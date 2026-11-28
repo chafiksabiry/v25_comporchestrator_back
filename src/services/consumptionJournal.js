@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
  */
 
 export const NATURES = ['octroi_forfait', 'recharge', 'consommation', 'ajustement', 'expiration'];
-export const TYPES = ['minutes', 'tokens'];
+export const TYPES = ['minutes', 'tokens', 'sms'];
 export const DEFAULT_LIMIT = 50;
 export const MAX_LIMIT = 200;
 /** Plafond de lignes d'un export CSV (au-delà : export tronqué, signalé par un en-tête). */
@@ -210,6 +210,36 @@ export function buildTokensRows({ wallet, payments, usage }) {
 }
 
 /**
+ * Lignes du journal des SMS (28/11/2026) : packs achetés (recharge) et SMS envoyés (consommation : une partie = 1 SMS ; un envoi refusé
+ * dont les SMS ont été rendus n'apparaît pas). Les SMS reçus sont gratuits : aucune ligne.
+ */
+export function buildSmsRows({ payments, messages }) {
+  const rows = [];
+  for (const p of payments || []) {
+    if (!p || p.status !== 'succeeded' || p.purpose !== 'sms_purchase') continue;
+    const quantity = Math.round(Number(p.quantity));
+    const date = isoOrNull(p.fulfilledAt);
+    if (!(quantity > 0) || !date) continue;
+    const id = String(p._id);
+    rows.push(row({
+      id: `payment:${id}:sms`, type: 'sms', date, nature: 'recharge', quantity,
+      reference: { paymentId: id, purpose: p.purpose, provider: str(p.provider), providerRef: str(p.providerRef), amountCents: Number.isFinite(Number(p.amount)) ? Number(p.amount) : null, currency: str(p.currency), pack: { sms: quantity } },
+      source: 'payment', reconstructed: true,
+    }));
+  }
+  for (const m of messages || []) {
+    const charged = Number(m.charged);
+    if (m.direction !== 'outbound' || !(charged > 0) || m.refundedAt) continue;
+    rows.push(row({
+      id: `sms:${String(m._id)}`, type: 'sms', date: isoOrNull(m.createdAt), nature: 'consommation', quantity: -charged,
+      reference: { direction: 'outbound', counterpart: maskCounterpart(m.counterpart), parts: charged, status: str(m.status) },
+      source: 'sms',
+    }));
+  }
+  return { rows };
+}
+
+/**
  * Trie (le plus récent d'abord) et pose le solde après opération en REMONTANT depuis le solde actuel : la ligne la plus récente
  * porte le solde actuel, chaque ligne précédente = solde de la suivante - quantité de la suivante. Une quantité inconnue
  * interrompt la chaîne (null avant elle) ; une ligne sans date n'a pas de solde. L'écart avec la somme du journal n'est pas
@@ -284,7 +314,7 @@ function parseBound(raw, edge) {
 /** Valide les paramètres ; lève QueryError(code) sinon. `paged: false` pour l'export (page et limite ignorées). */
 export function parseQuery(query = {}, { paged = true } = {}) {
   const type = query.type;
-  if (typeof type !== 'string' || !TYPES.includes(type)) throw new QueryError('invalid_type', 'type doit valoir minutes ou tokens.');
+  if (typeof type !== 'string' || !TYPES.includes(type)) throw new QueryError('invalid_type', 'type doit valoir minutes, tokens ou sms.');
   const from = parseBound(query.from, 'from');
   const to = parseBound(query.to, 'to');
   if (from && to && from > to) throw new QueryError('invalid_range', 'from doit précéder to.');

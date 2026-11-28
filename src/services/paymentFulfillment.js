@@ -110,6 +110,23 @@ export async function fulfillTokensPurchase(payment) {
   };
 }
 
+/** Pack de SMS (28/11/2026) : crédite le solde de SMS (séparé des minutes) ; appelé une seule fois par fulfillCompanyPaymentOnce. */
+export async function fulfillSmsPurchase(payment) {
+  const sms = Math.round(Number(payment.quantity || 0));
+  if (sms <= 0) throw new Error('Invalid SMS quantity on payment');
+  const { creditSms } = await import('./smsService.js');
+  const wallet = await creditSms(payment.companyId, sms, { purchased: true });
+  await notifyCompany({
+    companyId: payment.companyId,
+    key: `payment-${payment._id}`,
+    kind: 'sms',
+    title: 'SMS ajoutés',
+    message: `${sms.toLocaleString('fr-FR')} SMS ont été ajoutés. Solde : ${Number(wallet?.sms || 0).toLocaleString('fr-FR')} SMS.`,
+    actionPath: '/app/sms',
+  });
+  return { sms: wallet?.sms ?? null, purchasedSms: wallet?.purchasedSms ?? null, credited: sms };
+}
+
 /** Pack minutes + jetons : crédite chaque solde une seule fois (voir bundlePurchase.js). */
 export async function fulfillBundlePurchase(payment) {
   const flag = (name) => `meta.${name}`;
@@ -150,6 +167,7 @@ export async function fulfillCompanyPaymentOnce(payment) {
     else if (payment.purpose === 'minutes_purchase') result = await fulfillMinutesPurchase(payment);
     else if (payment.purpose === 'tokens_purchase') result = await fulfillTokensPurchase(payment);
     else if (payment.purpose === 'bundle_purchase') result = await fulfillBundlePurchase(payment);
+    else if (payment.purpose === 'sms_purchase') result = await fulfillSmsPurchase(payment);
     // NOMAD Traveler (paiement unique) : abonnement local de 21 jours, 30 minutes incluses, achat du numéro choisi.
     else if (payment.purpose === 'traveler_purchase') result = await (await import('./nomadTraveler.js')).fulfillTravelerPurchase(payment);
     else {

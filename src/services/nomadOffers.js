@@ -97,7 +97,8 @@ export function travelerNumberCountry(raw) {
   const e164 = toStrictE164(raw);
   if (!e164 || isPremiumRate(e164)) return null;
   if (e164.startsWith('+44')) return /^\+447[1-9]\d{8}$/.test(e164) ? 'GB' : null;
-  if (e164.startsWith('+33')) return /^\+33[1-5]\d{8}$/.test(e164) ? 'FR' : null;
+  // France : géographiques +33 1 à 5 (sans SMS) et +33 9 (avec SMS, dossier « France: National - Business », 28/11/2026).
+  if (e164.startsWith('+33')) return /^\+33[1-59]\d{8}$/.test(e164) ? 'FR' : null;
   if (e164.startsWith('+1')) {
     const { countryIso } = callingInfoOf(e164);
     return countryIso === 'US' || countryIso === 'CA' ? countryIso : null;

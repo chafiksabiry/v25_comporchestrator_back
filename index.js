@@ -58,6 +58,7 @@ import { identityVerificationRoutes, identityAdminRoutes } from './src/routes/id
 import { getIdentityConfig } from './src/services/identity/config.js';
 import { trialCallRoutes, trialCallController } from './src/routes/trialCall.js';
 import { nomadAppLinkRoutes } from './src/routes/nomadAppLink.js';
+import { smsRoutes } from './src/routes/sms.js';
 import { nomadTravelerRoutes } from './src/routes/nomadTraveler.js';
 import { expireTravelers, ensureTravelerPlan } from './src/services/nomadTraveler.js';
 import { startTrialCallJobs } from './src/services/trialCall/jobs.js';
@@ -100,6 +101,19 @@ mongoose.connect(config.mongodbUri, {
         db: mongoose.connection.db,
       }))
       .catch((e) => console.error('[twilio-capabilities] :', e?.message || e));
+  }
+  // SMS (28/11/2026) : avec SMS_WEBHOOK_SETUP=1, les lignes Twilio actives de CETTE base qui ont les SMS et dont la voix pointe déjà
+  // vers CET environnement reçoivent la smsUrl de cet environnement. Sans la variable : rien.
+  if (String(process.env.SMS_WEBHOOK_SETUP || '').trim() === '1') {
+    Promise.all([import('./src/services/smsLine.js'), import('./src/services/phoneNumberService.js'), import('./src/models/PhoneNumber.js'), import('./src/services/trialCall/config.js')])
+      .then(([{ setupSmsWebhooks }, { phoneNumberService }, { PhoneNumber }, { configuredTrialNumbers }]) => setupSmsWebhooks({ PhoneNumber, twilioClient: phoneNumberService.twilioClient, trialNumbers: configuredTrialNumbers() }))
+      .catch((e) => console.error('[sms-setup] :', e?.message || e));
+  }
+  // Diagnostic SMS en lecture seule (A2P 10DLC, services de messagerie, numéros) : avec LOG_TWILIO_SMS=1 seulement.
+  if (String(process.env.LOG_TWILIO_SMS || '').trim() === '1') {
+    Promise.all([import('./src/services/twilioSmsReport.js'), import('./src/services/phoneNumberService.js')])
+      .then(([{ logTwilioSmsReport }, { phoneNumberService }]) => logTwilioSmsReport({ twilioClient: phoneNumberService.twilioClient }))
+      .catch((e) => console.error('[twilio-sms] :', e?.message || e));
   }
   // Diagnostic en lecture seule des prix / exigences Telnyx pour l'Italie : avec LOG_TELNYX_IT_PRICING=1 seulement.
   if (String(process.env.LOG_TELNYX_IT_PRICING || '').trim() === '1') {
@@ -201,6 +215,8 @@ app.use('/admin/identity', identityAdminRoutes);
 app.use('/api/trial-call', trialCallRoutes);
 // « M'envoyer le lien par SMS » (app HARX Nomad) : lien harx.ai/app vers le mobile du compte, 1 par minute et 3 par jour.
 app.use('/api/nomad-app', nomadAppLinkRoutes);
+// SMS de la ligne (maquette du 28/11/2026) : conversations, envoi, solde de SMS, webhooks Twilio signés.
+app.use('/api/sms', smsRoutes);
 // NOMAD Traveler (26/11/2026) : offre, pièces de voyage, numéros US/CA/UK/FR, paiement unique.
 app.use('/api/nomad/traveler', nomadTravelerRoutes);
 
