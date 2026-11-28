@@ -13,7 +13,7 @@ const companyPaymentSchema = new mongoose.Schema({
   purpose: {
     type: String,
     required: true,
-    enum: ['wallet_deposit', 'minutes_purchase', 'tokens_purchase', 'bundle_purchase', 'subscription_upgrade', 'traveler_purchase'],
+    enum: ['wallet_deposit', 'minutes_purchase', 'tokens_purchase', 'bundle_purchase', 'subscription_upgrade', 'traveler_purchase', 'sms_purchase'],
     index: true
   },
   provider: {
@@ -33,7 +33,7 @@ const companyPaymentSchema = new mongoose.Schema({
     default: 'EUR',
     uppercase: true
   },
-  /** Minutes or tokens purchased when purpose is minutes_purchase / tokens_purchase. */
+  /** Minutes, tokens or SMS purchased when purpose is minutes_purchase / tokens_purchase / sms_purchase. */
   quantity: {
     type: Number,
     required: false,

@@ -8,7 +8,8 @@ import { frenchZoneFor, zoneOfFrenchNumber } from './frenchZones.js';
  */
 export function mergeSearchResults({ inventory = [], numbers = [], countryCode, locality, postalCode } = {}) {
   const zone = String(countryCode || '').toUpperCase() === 'FR' ? frenchZoneFor(locality, { postalCode }) : null;
-  const stock = zone ? inventory.filter((n) => zoneOfFrenchNumber(n.phoneNumber) === zone) : inventory;
+  // Les 09 (non géographiques, avec SMS) restent proposés quelle que soit la ville (28/11/2026).
+  const stock = zone ? inventory.filter((n) => zoneOfFrenchNumber(n.phoneNumber) === zone || /^\+339\d{8}$/.test(String(n.phoneNumber || ''))) : inventory;
   const seen = new Set(stock.map((n) => n.phoneNumber));
   return [...stock, ...numbers.filter((n) => !seen.has(n.phoneNumber))];
 }
