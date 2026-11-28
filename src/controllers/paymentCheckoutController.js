@@ -11,6 +11,7 @@ import { config } from '../config/env.js';
 import { paypalCaptureId, paypalCaptureNotCompleted, paypalOrderMismatch, stripeSessionMismatch } from '../services/paymentVerification.js';
 import { FALLBACK_PURCHASE_CURRENCY, formatAmountLabel, offerPurchaseCurrency } from '../services/purchaseCurrency.js';
 import { blockCentsFor, minutePacksFor, MINUTE_BLOCK, NOMAD_INCLUDED_MINUTES, TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, travelerPriceFor, NOMAD_ACTIVE_COUNTRIES, NOMAD_SOON_COUNTRIES } from '../services/nomadOffers.js';
+import { MAX_SMS_PER_PURCHASE, SMS_BLOCK, smsBlockPriceCents, smsPacksFor } from '../services/smsOffers.js';
 import {
   computeMinutesPurchaseCents,
   computeTokensPurchaseCents,
@@ -74,7 +75,7 @@ function sanitizePaymentReturnUrl(url, fallback) {
   return fallback;
 }
 
-async function computeAmountCents(purpose, { amountEuros, minutes, tokens, currency }) {
+async function computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency }) {
   if (purpose === 'wallet_deposit') {
     const euros = Number(amountEuros);
     if (!Number.isFinite(euros) || euros <= 0) return null;
@@ -85,6 +86,9 @@ async function computeAmountCents(purpose, { amountEuros, minutes, tokens, curre
   }
   if (purpose === 'tokens_purchase') {
     return computeTokensPurchaseCents(tokens);
+  }
+  if (purpose === 'sms_purchase') {
+    return smsBlockPriceCents(sms, currency);
   }
   if (purpose === 'bundle_purchase') {
     const qty = parseBundleQuantities({ minutes, tokens });
@@ -128,6 +132,10 @@ export const paymentCheckoutController = {
           tokenPacks: pricing.tokenPacks,
           tokensCustomRateCents: pricing.tokensCustomRateCents,
           tokensCustomRateEuros: pricing.tokensCustomRateCents / 100,
+          // Packs de SMS (28/11/2026) : 30 SMS = 5 (€, $, £) ou 8 $ CA ; 60 / 150 / 300 SMS. Aucun prix à l'unité affiché.
+          smsBlock: { sms: SMS_BLOCK.sms, priceCents: blockCentsFor(currency) },
+          smsPacks: smsPacksFor(currency),
+          smsMaxPerPurchase: MAX_SMS_PER_PURCHASE,
         }
       });
     } catch (error) {
@@ -138,16 +146,16 @@ export const paymentCheckoutController = {
 
   async initCheckout(req, res) {
     try {
-      const { companyId, purpose, provider, amountEuros, minutes, tokens, returnUrl, apiBaseUrl } = req.body;
+      const { companyId, purpose, provider, amountEuros, minutes, tokens, sms, returnUrl, apiBaseUrl } = req.body;
 
       if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
         return res.status(400).json({ error: 'Valid companyId is required' });
       }
       // On ne déclenche un paiement que pour SA société (propriétaire) : 403 avant toute création de paiement ou de session chez Stripe/PayPal.
       if (!(await guardCompanyAccess(req, res, companyId, { ownerOnly: true }))) return;
-      if (!['wallet_deposit', 'minutes_purchase', 'tokens_purchase', 'bundle_purchase'].includes(purpose)) {
+      if (!['wallet_deposit', 'minutes_purchase', 'tokens_purchase', 'bundle_purchase', 'sms_purchase'].includes(purpose)) {
         return res.status(400).json({
-          error: "purpose must be 'wallet_deposit', 'minutes_purchase', 'tokens_purchase' or 'bundle_purchase'"
+          error: "purpose must be 'wallet_deposit', 'minutes_purchase', 'tokens_purchase', 'bundle_purchase' or 'sms_purchase'"
         });
       }
       if (!['stripe', 'paypal'].includes(provider)) {
@@ -157,12 +165,19 @@ export const paymentCheckoutController = {
       if (provider !== 'stripe' && (purpose === 'minutes_purchase' || purpose === 'bundle_purchase')) {
         return res.status(400).json({ error: 'stripe_only', code: 'STRIPE_ONLY_FOR_MINUTES', message: 'Les minutes s’achètent par carte (Stripe) uniquement.' });
       }
+      // Packs de SMS (28/11/2026) : Stripe seulement, et seulement pour une ligne qui a les SMS (« SMS offerts »).
+      if (purpose === 'sms_purchase') {
+        if (provider !== 'stripe') return res.status(400).json({ error: 'stripe_only', code: 'STRIPE_ONLY_FOR_SMS', message: 'Les SMS s’achètent par carte (Stripe) uniquement.' });
+        const { smsLineOf, lineHasSms } = await import('../services/smsService.js');
+        const line = await smsLineOf(companyId);
+        if (!line || !(await lineHasSms(line))) return res.status(409).json({ error: 'sms_not_available', code: 'SMS_NOT_AVAILABLE', message: 'Les SMS ne sont pas disponibles sur ce numéro. Vos appels, le journal et le répondeur fonctionnent comme d’habitude.' });
+      }
 
       const currency = purpose === 'wallet_deposit' ? WALLET_CURRENCY : await offerPurchaseCurrency(req, companyId);
-      const amountCents = await computeAmountCents(purpose, { amountEuros, minutes, tokens, currency });
+      const amountCents = await computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency });
       if (amountCents == null || amountCents <= 0) {
         // Minutes : par tranche de 30 min seulement (30, 60, 90…).
-        return res.status(400).json({ error: 'Invalid amount, minutes or tokens quantity', ...(purpose === 'minutes_purchase' || purpose === 'bundle_purchase' ? { code: 'MINUTES_BLOCK_REQUIRED', blockMinutes: MINUTE_BLOCK.minutes } : {}) });
+        return res.status(400).json({ error: 'Invalid amount, minutes or tokens quantity', ...(purpose === 'minutes_purchase' || purpose === 'bundle_purchase' ? { code: 'MINUTES_BLOCK_REQUIRED', blockMinutes: MINUTE_BLOCK.minutes } : {}), ...(purpose === 'sms_purchase' ? { code: 'SMS_BLOCK_REQUIRED', blockSms: SMS_BLOCK.sms } : {}) });
       }
 
       const quantity =
@@ -170,7 +185,9 @@ export const paymentCheckoutController = {
           ? Number(minutes)
           : purpose === 'tokens_purchase'
             ? Number(tokens)
-            : Number(amountEuros);
+            : purpose === 'sms_purchase'
+              ? Number(sms)
+              : Number(amountEuros);
 
       const bundle = purpose === 'bundle_purchase' ? parseBundleQuantities({ minutes, tokens }) : null;
       const payment = await CompanyPayment.create({
@@ -180,7 +197,7 @@ export const paymentCheckoutController = {
         amount: amountCents,
         currency,
         quantity:
-          purpose === 'minutes_purchase' || purpose === 'tokens_purchase'
+          purpose === 'minutes_purchase' || purpose === 'tokens_purchase' || purpose === 'sms_purchase'
             ? quantity
             : undefined,
         ...(bundle ? { meta: { minutes: bundle.minutes, tokens: bundle.tokens } } : {}),
@@ -211,7 +228,9 @@ export const paymentCheckoutController = {
               ? bundleLabel(bundle)
               : purpose === 'tokens_purchase'
                 ? `HARX — ${quantity.toLocaleString('fr-FR')} tokens AI`
-                : `HARX — ${quantity} minutes d'appel`;
+                : purpose === 'sms_purchase'
+                  ? `HARX — ${quantity} SMS`
+                  : `HARX — ${quantity} minutes d'appel`;
 
         const paypalOrder = await paypalService.createOrder({
           amountCents,
@@ -263,7 +282,9 @@ export const paymentCheckoutController = {
               ? bundleLabel(bundle)
               : purpose === 'tokens_purchase'
                 ? `HARX — ${quantity.toLocaleString('fr-FR')} tokens AI`
-                : `HARX — ${quantity} minutes d'appel`;
+                : purpose === 'sms_purchase'
+                  ? `HARX — ${quantity} SMS`
+                  : `HARX — ${quantity} minutes d'appel`;
 
         try {
           const session = await stripeService.createOneShotCheckoutSession({

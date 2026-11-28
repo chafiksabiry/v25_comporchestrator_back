@@ -61,6 +61,15 @@ export const voicemailPayload = ({ from = '', durationSeconds = 0, recordingSid 
   url: '/app/voicemails',
 });
 
+/** SMS reçu (maquette SMS du 28/11/2026) : comme un appel, le titre dit qui écrit ; le texte du SMS n'est montré que dans l'application. */
+export const smsPayload = ({ from = '', name = '', messageId = '', language } = {}) => ({
+  kind: 'sms',
+  title: staffTexts(language).pushSmsTitle(String(name).slice(0, 80) || from || staffTexts(language).hiddenNumber),
+  body: name && from ? from : '',
+  tag: messageId ? `sms-${messageId}` : 'sms',
+  url: '/app/sms',
+});
+
 /** Message pris à l'accueil, urgent (prise du message) ou relancé : le contenu du message reste dans l'application, la notification n'en dit que l'essentiel. */
 export const messagePayload = ({ callerName = '', urgent = false, reminder = false, id = '', language } = {}) => ({
   kind: 'message',
