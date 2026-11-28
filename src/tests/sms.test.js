@@ -262,8 +262,8 @@ test('recherche France : +339 avec SMS ajoutés aux géographiques, même avec u
   const cap = (sms) => ({ voice: true, SMS: sms, MMS: false });
   phoneNumberService.twilioClient = {
     availablePhoneNumbers: () => ({
-      local: { list: async (o) => (o.contains ? [] : [{ phoneNumber: '+33142000001', locality: 'Paris', capabilities: cap(false) }, { phoneNumber: '+33142000002', locality: 'Paris', capabilities: cap(false) }, { phoneNumber: '+33939000099', capabilities: cap(false) }]) },
-      national: { list: async (o) => { assert.equal(o.contains, '+339'); assert.equal(o.smsEnabled, true); return [{ phoneNumber: '+33939000001', capabilities: cap(true) }, { phoneNumber: '+33939000002', capabilities: cap(true) }]; } },
+      local: { list: async (o) => (o.contains === '+339' ? (assert.equal(o.smsEnabled, true), [{ phoneNumber: '+33939000001', capabilities: cap(true) }, { phoneNumber: '+33939000002', capabilities: cap(true) }]) : o.contains ? [] : [{ phoneNumber: '+33142000001', locality: 'Paris', capabilities: cap(false) }, { phoneNumber: '+33142000002', locality: 'Paris', capabilities: cap(false) }, { phoneNumber: '+33939000099', capabilities: cap(false) }]) },
+      national: { list: async () => { throw Object.assign(new Error('not found'), { status: 404 }); } },
     }),
   };
   try {

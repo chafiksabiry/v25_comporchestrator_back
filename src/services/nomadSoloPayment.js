@@ -117,8 +117,8 @@ export async function numberStillAvailable({ phoneNumber, country }, { service }
   let readOne = false;
   for (const cc of peers) {
     try {
-      // Mobile britannique (+447) : catalogue des mobiles ; France +339 (SMS, 28/11/2026) : catalogue « national », puis « local ».
-      const types = cc === 'GB' && /^\+447/.test(phoneNumber) ? ['mobile'] : cc === 'FR' && /^\+339/.test(phoneNumber) ? ['national', 'local'] : ['local'];
+      // Mobile britannique (+447) : catalogue des mobiles ; France +339 (SMS, 28/11/2026) : catalogue « local », comme les géographiques.
+      const types = cc === 'GB' && /^\+447/.test(phoneNumber) ? ['mobile'] : ['local'];
       for (const type of types) {
         const list = await svc.twilioClient.availablePhoneNumbers(cc)[type].list({ contains, limit: 50 });
         readOne = true;

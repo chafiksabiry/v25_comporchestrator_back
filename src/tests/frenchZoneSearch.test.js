@@ -84,6 +84,7 @@ assert.equal(buildPrefixSearchOptions({ pageSize: 50, prefix: '+334' }).inLocali
 assert.deepEqual(buildLocalSearchOptions({ pageSize: 50, locality: 'MONTPELLIER' }), { limit: 50, pageSize: 50, voiceEnabled: true, inLocality: 'MONTPELLIER' });
 
 // ── Recherche Twilio (simulée) ─────────────────────────────────────────────
+// Depuis le 28/11/2026, une recherche France ajoute une recherche des +339 avec SMS (contains '+339') : elle n'est pas comptée ici.
 const fr = (zone, i) => ({ phoneNumber: `+33${zone}${String(67000000 + i).padStart(8, '0')}`, friendlyName: 'x', locality: null, region: null, isoCountry: 'FR', capabilities: { voice: true } });
 let calls = [];
 let answers = [];
@@ -102,7 +103,7 @@ phoneNumberService.isRegulatoryBundleRequired = async () => false;
 // Montpellier : la recherche par ville est vide, le préfixe +334 donne les numéros du Sud-Est (les autres préfixes sont écartés)
 setTwilio('FR', [[], [...Array.from({ length: 14 }, (_, i) => fr(4, i)), fr(1, 99), fr(9, 98)]]);
 let found = await phoneNumberService.searchTwilioNumbers({ countryCode: 'FR', locality: 'MONTPELLIER', limit: 50 });
-assert.equal(calls.length, 2);
+assert.equal(calls.filter((c) => c.contains !== '+339').length, 2);
 assert.equal(calls[0].inLocality, 'MONTPELLIER');
 assert.equal(calls[1].contains, '+334');
 assert.equal(calls[1].inLocality, undefined);
@@ -116,7 +117,7 @@ assert.ok(found.every((n) => n.phoneNumber.startsWith('+334')));
 setTwilio('FR', [[], []]);
 found = await phoneNumberService.searchTwilioNumbers({ countryCode: 'FR', locality: 'Montpellier', limit: 50 });
 assert.deepEqual(found, []);
-assert.equal(calls.length, 2);
+assert.equal(calls.filter((c) => c.contains !== '+339').length, 2);
 
 // Filet : Twilio refuse la recherche par préfixe (400) : les numéros 04 trouvés par ville sont gardés, pas d'erreur
 {
@@ -126,14 +127,14 @@ assert.equal(calls.length, 2);
     availablePhoneNumbers: () => ({ local: { list: async (opts) => { calls.push(opts); if (opts.contains) { const e = new Error('Invalid Contains'); e.status = 400; throw e; } return byCity; } } }),
   };
   found = await phoneNumberService.searchTwilioNumbers({ countryCode: 'FR', locality: 'Montpellier', limit: 50 });
-  assert.equal(calls.length, 2);
+  assert.equal(calls.filter((c) => c.contains !== '+339').length, 2);
   assert.deepEqual(found.map((n) => n.phoneNumber), byCity.map((n) => n.phoneNumber));
 }
 
 // Paris : la recherche par ville suffit (au moins 12 numéros de la zone), un seul appel
 setTwilio('FR', [Array.from({ length: 30 }, (_, i) => fr(1, i))]);
 found = await phoneNumberService.searchTwilioNumbers({ countryCode: 'FR', locality: 'Paris', limit: 50 });
-assert.equal(calls.length, 1);
+assert.equal(calls.filter((c) => c.contains !== '+339').length, 1);
 assert.equal(calls[0].inLocality, 'Paris');
 assert.equal(found.length, 30);
 
@@ -151,7 +152,7 @@ assert.equal(found.length, 1);
 // Ville inconnue : comportement d'avant (une recherche par ville, pas de préfixe)
 setTwilio('FR', [[]]);
 found = await phoneNumberService.searchTwilioNumbers({ countryCode: 'FR', locality: 'Trifouillis', limit: 50 });
-assert.equal(calls.length, 1);
+assert.equal(calls.filter((c) => c.contains !== '+339').length, 1);
 assert.equal(calls[0].inLocality, 'Trifouillis');
 assert.equal(calls[0].contains, undefined);
 assert.deepEqual(found, []);
@@ -159,7 +160,7 @@ assert.deepEqual(found, []);
 // Sans ville : une seule recherche large, inchangée
 setTwilio('FR', [[fr(1, 1), fr(2, 2), fr(9, 3)]]);
 found = await phoneNumberService.searchTwilioNumbers({ countryCode: 'FR', limit: 50 });
-assert.equal(calls.length, 1);
+assert.equal(calls.filter((c) => c.contains !== '+339').length, 1);
 assert.deepEqual(calls[0], { limit: 50, pageSize: 50, voiceEnabled: true });
 assert.deepEqual(found.map((n) => n.phoneNumber), [fr(1, 1), fr(2, 2)].map((n) => n.phoneNumber));
 
@@ -167,13 +168,13 @@ assert.deepEqual(found.map((n) => n.phoneNumber), [fr(1, 1), fr(2, 2)].map((n) =
 const gbNum = { phoneNumber: '+442071234567', friendlyName: 'x', locality: 'London', region: 'GB', isoCountry: 'GB', capabilities: { voice: true } };
 setTwilio('GB', [[gbNum]]);
 found = await phoneNumberService.searchTwilioNumbers({ countryCode: 'GB', locality: 'London', limit: 50 });
-assert.equal(calls.length, 1);
+assert.equal(calls.filter((c) => c.contains !== '+339').length, 1);
 assert.equal(calls[0].inLocality, 'London');
 assert.equal(calls[0].contains, undefined);
 assert.deepEqual(found.map((n) => n.phoneNumber), ['+442071234567']);
 setTwilio('GB', [[]]);
 assert.deepEqual(await phoneNumberService.searchTwilioNumbers({ countryCode: 'GB', locality: 'Manchester', limit: 50 }), []);
-assert.equal(calls.length, 1);
+assert.equal(calls.filter((c) => c.contains !== '+339').length, 1);
 
 // ── Ordre et filtrage du stock ─────────────────────────────────────────────
 const stock = ['+33162044030', '+33218940260', '+33318940261', '+33418940262'].map((phoneNumber) => ({ phoneNumber, inventory: true }));
