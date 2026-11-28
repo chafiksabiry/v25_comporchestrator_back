@@ -112,7 +112,8 @@ test('Traveler : numéros des États-Unis, du Canada (locaux), du Royaume-Uni (m
   assert.equal(O.travelerNumberCountry('+447700900123'), 'GB');
   assert.equal(O.travelerNumberCountry('+33142000001'), 'FR');
   assert.equal(O.travelerNumberCountry('+33512345678'), 'FR');
-  for (const bad of ['+447012345678', '+442079460958', '+18765551234', '+19005551234', '+33612345678', '+33912345678', '+4915112345678', '+390612345678', 'abc', '']) {
+  assert.equal(O.travelerNumberCountry('+33912345678'), 'FR'); // +339 avec SMS (28/11/2026)
+  for (const bad of ['+447012345678', '+442079460958', '+18765551234', '+19005551234', '+33612345678', '+33812345678', '+4915112345678', '+390612345678', 'abc', '']) {
     assert.equal(O.travelerNumberCountry(bad), null, bad);
   }
   assert.deepEqual([...O.TRAVELER_NUMBER_COUNTRIES], ['US', 'CA', 'GB', 'FR']);
