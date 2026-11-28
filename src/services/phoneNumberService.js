@@ -262,7 +262,7 @@ class PhoneNumberService {
       locality: number.locality,
       region: number.region,
       isoCountry: number.isoCountry,
-      type: countryCode === 'GB' && isUkMobileNumber(number.phoneNumber) ? 'mobile' : countryCode === 'FR' && isFrenchSmsNumber(number.phoneNumber) ? 'national' : 'local',
+      type: countryCode === 'GB' && isUkMobileNumber(number.phoneNumber) ? 'mobile' : 'local',
       // Capacité SMS lue chez Twilio au moment de la recherche (« SMS offerts » / « Sans SMS » à l'écran).
       sms: smsCapable(number.capabilities),
       capabilities: {
@@ -323,12 +323,13 @@ class PhoneNumberService {
         numbers = inZone;
       }
 
-      // Numéros AVEC SMS (28/11/2026) : France +339 (catalogue « national », et ceux que Twilio range en « local »), Royaume-Uni mobiles +447.
+      // Numéros AVEC SMS (28/11/2026) : France +339 (catalogue « local » de Twilio), Royaume-Uni mobiles +447.
       // Une panne de ce catalogue n'empêche jamais la liste des numéros sans SMS.
       const extra = [];
       if (countryCode === 'FR') {
         try {
-          extra.push(...(await listWithTimeout({ limit: pageSize, pageSize, voiceEnabled: true, smsEnabled: true, contains: '+339' }, 'national')));
+          // Constat recette du 28/11 : Twilio range les +339 dans le catalogue « local » (le catalogue « national » FR répond 404).
+          extra.push(...(await listWithTimeout({ limit: pageSize, pageSize, voiceEnabled: true, smsEnabled: true, contains: '+339' }, 'local')));
         } catch (e) {
           console.warn('[telephony] numéros +339 indisponibles :', e?.message || e);
         }

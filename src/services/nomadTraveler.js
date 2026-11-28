@@ -176,7 +176,7 @@ export async function searchTravelerNumbers(countryRaw, { limit = 30, service, l
     .filter((n) => travelerNumberCountry(n.phoneNumber) === cc)
     .slice(0, size)
     // Capacité SMS lue chez Twilio (« SMS offerts » / « Sans SMS », 28/11/2026) ; France : +339 avec SMS en plus des géographiques.
-    .map((n) => ({ phoneNumber: n.phoneNumber, country: cc, locality: n.locality || null, region: n.region || null, type: cc === 'GB' ? 'mobile' : n.type === 'national' ? 'national' : 'local', sms: Boolean(n.sms ?? n.capabilities?.sms ?? n.capabilities?.SMS) }));
+    .map((n) => ({ phoneNumber: n.phoneNumber, country: cc, locality: n.locality || null, region: n.region || null, type: cc === 'GB' ? 'mobile' : 'local', sms: Boolean(n.sms ?? n.capabilities?.sms ?? n.capabilities?.SMS) }));
 }
 
 /** Le numéro est-il encore proposé à la vente (ou libre dans le stock HARX) ? Lecture impossible : `unknown`. */
@@ -190,7 +190,7 @@ export async function travelerNumberAvailable(phoneNumber, { service } = {}) {
   } catch { /* stock illisible : on regarde le catalogue */ }
   try {
     const contains = phoneNumber.replace(/\D/g, '').slice(-9);
-    const types = country === 'GB' ? ['mobile'] : country === 'FR' && /^\+339/.test(phoneNumber) ? ['national', 'local'] : ['local'];
+    const types = country === 'GB' ? ['mobile'] : ['local'];
     const peers = country === 'US' || country === 'CA' ? ['US', 'CA'] : [country];
     for (const cc of peers) {
       for (const type of types) {

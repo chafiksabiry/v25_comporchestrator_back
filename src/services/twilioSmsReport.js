@@ -54,7 +54,6 @@ export async function logTwilioSmsReport({ twilioClient: c, log = console.log } 
       const rows = await safe(`catalogue ${label}`, fn, log);
       if (rows) log(`${SMS_LOG_PREFIX} catalogue ${label} : ${rows.length} numéro(s) proposé(s) avec SMS${rows[0] ? ` (ex. ${rows[0].phoneNumber})` : ''}`);
     };
-    await sample('France national +339', () => c.availablePhoneNumbers('FR').national.list({ smsEnabled: true, voiceEnabled: true, contains: '+339', limit: 20 }));
     await sample('France local +339', () => c.availablePhoneNumbers('FR').local.list({ smsEnabled: true, voiceEnabled: true, contains: '+339', limit: 20 }));
     await sample('Royaume-Uni mobile +447', () => c.availablePhoneNumbers('GB').mobile.list({ smsEnabled: true, voiceEnabled: true, limit: 20 }));
     log(`${SMS_LOG_PREFIX} fin`);
