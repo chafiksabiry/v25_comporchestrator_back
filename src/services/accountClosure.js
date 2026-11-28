@@ -1,5 +1,7 @@
 import mongoose from 'mongoose';
 import { isProtectedAccount } from './accountGate.js';
+// Même préfixe que TRAVELER_SUB_PREFIX (services/nomadTraveler.js), recopié pour ne pas charger ce service ici.
+const TRAVELER_SUB_PREFIX = 'traveler_';
 
 /**
  * Suppression d'un compte, partie orchestrateur (maquettes A3 et B4 ; appelée par v25_registration_backend, qui efface ensuite le compte
@@ -143,6 +145,15 @@ export async function purgeAccount({ userId, companyIds = [] } = {}, overrides =
   const subs = companies.length ? (await d.liveSubscriptions(companies)) || [] : [];
   for (const sub of subs) {
     const sid = String(sub.stripeSubscriptionId || '');
+    // Pass NOMAD Traveler (paiement unique Stripe, référence « traveler_… ») : aucun abonnement à résilier chez Stripe ;
+    // le pass est clos ici, sans remboursement (constat recette du 28/11/2026 : la suppression échouait en 409).
+    if (sub.provider !== 'paypal' && sid.startsWith(TRAVELER_SUB_PREFIX)) {
+      await d.markVoluntary(sub, at);
+      await d.markCanceled(sub);
+      out.subscriptionsCanceled.push(sid);
+      d.log(`pass Traveler ${sid} clos (suppression du compte, sans remboursement)`);
+      continue;
+    }
     if (sub.provider === 'paypal' || !sid.startsWith('sub_')) {
       throw new AccountPurgeError(409, 'SUBSCRIPTION_NOT_STRIPE', 'A live subscription is not managed by Stripe');
     }
