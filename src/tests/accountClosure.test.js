@@ -273,3 +273,15 @@ test('authenticate : jeton déjà émis d’un compte désactivé => 403 ACCOUNT
   authenticate({ headers: { authorization: token }, method: 'GET', originalUrl: '/x' }, res(), () => { sync = true; });
   assert.equal(sync, true);
 });
+
+test('suppression : pass NOMAD Traveler (paiement unique « traveler_… ») clos sans appel Stripe, numéro remis en stock, données effacées', async () => {
+  const t = env({ liveSubscriptions: async () => [{ _id: 'S3', companyId: CO, provider: 'stripe', stripeSubscriptionId: 'traveler_pi_123', status: 'active' }] });
+  const out = await purgeAccount({ userId: USER, companyIds: [CO] }, t.deps);
+  const order = t.steps.map((s) => s[0]);
+  assert.equal(order.includes('stripeCancel'), false);
+  assert.ok(order.indexOf('voluntary') < order.indexOf('canceled'));
+  assert.ok(order.indexOf('canceled') < order.indexOf('returnToInventory'));
+  assert.deepEqual(out.subscriptionsCanceled, ['traveler_pi_123']);
+  assert.deepEqual(out.numbersReturned, [NUM]);
+  assert.ok(t.deleted.some((d) => d[0] === 'IdentityVerification'));
+});
