@@ -228,7 +228,8 @@ const rowsOf = (r) => r.body.data.items;
 
 // ---------- Filtres : type, période, nature ----------
 {
-  for (const t of [undefined, '', 'sms', 'MINUTES ', ['minutes']]) {
+  // « sms » est un type valide depuis le 28/11/2026 (journal des SMS).
+  for (const t of [undefined, '', 'SMS', 'MINUTES ', ['minutes']]) {
     const r = await get({ type: t });
     assert.equal(r.code, 400); assert.equal(r.body.code, 'invalid_type');
   }
