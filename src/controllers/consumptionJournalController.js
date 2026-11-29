@@ -40,7 +40,7 @@ const defaultLoaders = {
     const [wallet, payments, messages] = await Promise.all([
       SmsCompany.findOne({ companyId: oid }).select('sms').lean(),
       CompanyPayment.find({ companyId: oid, status: 'succeeded', purpose: 'sms_purchase' }).sort({ fulfilledAt: -1 }).limit(max + 1).lean(),
-      SmsMessage.find({ companyId: oid, direction: 'outbound', charged: { $gt: 0 } }).select('direction charged refundedAt createdAt counterpart status').sort({ createdAt: -1 }).limit(max + 1).lean(),
+      SmsMessage.find({ companyId: oid, direction: 'outbound', charged: { $gt: 0 } }).select('direction parts charged ratePerPart destinationIso refundedAt createdAt counterpart status').sort({ createdAt: -1 }).limit(max + 1).lean(),
     ]);
     const p = cap(payments, max, (x) => x.fulfilledAt || x.updatedAt || x.createdAt);
     const m = cap(messages, max, (x) => x.createdAt);

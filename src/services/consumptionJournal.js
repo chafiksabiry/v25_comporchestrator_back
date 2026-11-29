@@ -210,7 +210,8 @@ export function buildTokensRows({ wallet, payments, usage }) {
 }
 
 /**
- * Lignes du journal des SMS (28/11/2026) : packs achetés (recharge) et SMS envoyés (consommation : une partie = 1 SMS ; un envoi refusé
+ * Lignes du journal des SMS (28/11/2026) : packs achetés (recharge) et SMS envoyés (consommation : SMS débités = parties × SMS par
+ * partie, 1 même pays, plus vers un autre pays depuis le 29/11/2026 : `charged`, `ratePerPart`, `destinationIso` ; un envoi refusé
  * dont les SMS ont été rendus n'apparaît pas). Les SMS reçus sont gratuits : aucune ligne.
  */
 export function buildSmsRows({ payments, messages }) {
@@ -232,7 +233,10 @@ export function buildSmsRows({ payments, messages }) {
     if (m.direction !== 'outbound' || !(charged > 0) || m.refundedAt) continue;
     rows.push(row({
       id: `sms:${String(m._id)}`, type: 'sms', date: isoOrNull(m.createdAt), nature: 'consommation', quantity: -charged,
-      reference: { direction: 'outbound', counterpart: maskCounterpart(m.counterpart), parts: charged, status: str(m.status) },
+      reference: {
+        direction: 'outbound', counterpart: maskCounterpart(m.counterpart), parts: Number(m.parts) > 0 ? Number(m.parts) : charged, charged,
+        ratePerPart: Number(m.ratePerPart) > 0 ? Number(m.ratePerPart) : 1, ...(m.destinationIso ? { destinationIso: str(m.destinationIso) } : {}), status: str(m.status),
+      },
       source: 'sms',
     }));
   }

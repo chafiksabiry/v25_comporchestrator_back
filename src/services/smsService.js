@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { smsSegments, MAX_SMS_PARTS } from './smsSegments.js';
-import { checkDestination, countryPrefixOf, toStrictE164 } from './outboundDestinations.js';
+import { COUNTRY_CATALOG, callingInfoOf, checkDestination, countryPrefixOf, toStrictE164 } from './outboundDestinations.js';
+import { defaultPriceCache, smsRatePerPart } from './smsPricing.js';
 import { smsStatusCallbackUrl, syncLineSms } from './smsLine.js';
 import { maskNumber } from './inboundWebhook.js';
 
@@ -10,7 +11,9 @@ import { maskNumber } from './inboundWebhook.js';
  *    Twilio annonce `capabilities.sms` pour ce numéro (« SMS offerts ») ; sinon « Sans SMS » : appels seulement.
  *  - Solde de SMS SÉPARÉ des minutes, 0 SMS inclus ; chaque partie envoyée décompte 1 SMS par une écriture conditionnelle atomique
  *    (jamais de solde négatif) ; les SMS reçus sont gratuits ; solde insuffisant : envoi bloqué (402 SMS_BALANCE_EMPTY).
- *  - Destinataire : même indicatif pays que la ligne ; numéros courts et surtaxés bloqués (règle des appels sortants, checkDestination).
+ *  - Destinataire : tout pays « dans la limite du crédit » (décision du fondateur du 29/11/2026) ; numéros courts, surtaxés, invalides
+ *    toujours bloqués (checkDestination). Même indicatif que la ligne : 1 SMS par partie ; autre indicatif : ceil(prix Twilio sortant de la
+ *    destination / prix sortant du pays de la ligne) SMS par partie (smsPricing.js), prix illisible : refus SMS_DESTINATION_UNAVAILABLE.
  *  - Un envoi refusé par Twilio (erreur à l'envoi ou statut `failed`) rend ses SMS une seule fois (`refundedAt`).
  *  - Conversations conservées par entreprise et par ligne ; le nom du contact HARX remplace le numéro.
  * Dépendances injectables (`deps`) pour les tests : modèles, client Twilio, notifications.
@@ -22,6 +25,7 @@ export const SMS_BALANCE_EMPTY = 'SMS_BALANCE_EMPTY';
 export const SMS_EMPTY = 'SMS_EMPTY';
 export const SMS_TOO_LONG = 'SMS_TOO_LONG';
 export const SMS_SEND_FAILED = 'SMS_SEND_FAILED';
+export const SMS_DESTINATION_UNAVAILABLE = 'SMS_DESTINATION_UNAVAILABLE';
 export const MAX_SMS_CHARS = 1600;
 
 export const SMS_MESSAGES = Object.freeze({
@@ -31,7 +35,25 @@ export const SMS_MESSAGES = Object.freeze({
   [SMS_TOO_LONG]: 'Message trop long.',
   [SMS_SEND_FAILED]: 'Le SMS n’a pas pu être envoyé. Vos SMS ne sont pas décomptés.',
   [SMS_NO_LINE]: 'Aucune ligne active.',
+  [SMS_DESTINATION_UNAVAILABLE]: 'Les SMS vers ce pays ne sont pas disponibles pour le moment. Aucun SMS n’a été décompté.',
 });
+
+/** Refus « destination non disponible » dans les 4 langues du portail (le français reste dans `message`). */
+export const DESTINATION_UNAVAILABLE_TEXTS = Object.freeze({
+  messageEn: 'Texts to this country are not available right now. No SMS was deducted from your balance.',
+  messageEs: 'Los SMS a este país no están disponibles por ahora. No se ha descontado ningún SMS.',
+  messageAr: 'الرسائل القصيرة إلى هذا البلد غير متاحة حاليًا. لم يُخصم أي رسالة من رصيدك.',
+});
+/** Solde non nul mais insuffisant pour le coût total (SMS vers un autre pays, 29/11/2026) : textes dans les 4 langues. */
+export function insufficientTexts(needed, balance) {
+  return {
+    message: `Solde insuffisant : cet envoi coûte ${needed} SMS, il vous en reste ${balance}. Rien n’a été décompté.`,
+    messageEn: `Not enough SMS: this text costs ${needed} SMS and you have ${balance} left. Nothing was deducted.`,
+    messageEs: `Saldo insuficiente: este envío cuesta ${needed} SMS y le quedan ${balance}. No se ha descontado nada.`,
+    messageAr: `الرصيد غير كافٍ: تكلفة هذه الرسالة ${needed} رسالة ويتبقى لديك ${balance}. لم يُخصم أي شيء.`,
+  };
+}
+const ALL_PREFIXES = COUNTRY_CATALOG.map((c) => c.prefix);
 
 export class SmsError extends Error {
   constructor(status, code, extra = {}) {
@@ -130,6 +152,7 @@ export const messageView = (m) => ({
   parts: m.parts,
   at: m.createdAt,
   counterpart: m.counterpart,
+  ...(m.direction === 'outbound' ? { charged: Number(m.charged) || 0, ratePerPart: Number(m.ratePerPart) || 1 } : {}),
   ...(m.errorCode ? { errorCode: m.errorCode } : {}),
   ...(m.direction === 'inbound' ? { read: Boolean(m.readAt) } : {}),
 });
@@ -223,6 +246,45 @@ export async function markConversationRead(companyId, counterpartRaw, deps = {})
   return { updated: r.modifiedCount ?? r.nModified ?? 0 };
 }
 
+async function priceCacheOf(deps) {
+  if (deps.priceCache) return deps.priceCache;
+  return defaultPriceCache(await twilioOf(deps));
+}
+
+/**
+ * Coût d'un envoi en SMS du solde (décision du 29/11/2026) : destination contrôlée (invalide, surtaxée, inconnue : refus 422), même
+ * indicatif que la ligne : 1 par partie ; sinon ceil(prix max destination / prix min pays de la ligne) par partie, prix illisible : refus.
+ */
+export async function smsCostFor(line, rawTo, parts, deps = {}) {
+  const lineE164 = toStrictE164(line.phoneNumber);
+  const linePrefix = countryPrefixOf(lineE164);
+  const dest = checkDestination(rawTo, ALL_PREFIXES);
+  if (!dest.ok) throw new SmsError(422, dest.code, { reason: dest.reason, message: dest.message, messageEn: dest.messageEn, messageEs: dest.messageEs, messageAr: dest.messageAr });
+  const lineIso = callingInfoOf(lineE164).countryIso;
+  const destinationIso = callingInfoOf(dest.to).countryIso;
+  const sameCountry = Boolean(linePrefix) && countryPrefixOf(dest.to) === linePrefix;
+  let ratePerPart = 1;
+  if (!sameCountry) {
+    const unavailable = () => new SmsError(422, SMS_DESTINATION_UNAVAILABLE, { ...DESTINATION_UNAVAILABLE_TEXTS, ...(destinationIso ? { destinationIso } : {}) });
+    if (!lineIso || !destinationIso) throw unavailable();
+    const cache = await priceCacheOf(deps);
+    const [lp, dp] = await Promise.all([cache.pricesOf(lineIso), cache.pricesOf(destinationIso)]);
+    ratePerPart = smsRatePerPart(lp?.min, dp?.max);
+    if (!ratePerPart) throw unavailable();
+  }
+  return { to: dest.to, sameCountry, lineIso, destinationIso, ratePerPart, parts, total: ratePerPart * parts };
+}
+
+/** Devis avant envoi (portail) : coût d'un message de `segments` parties vers `to`, et solde. Ne débite rien. */
+export async function quoteSms({ companyId, to, segments = 1 }, deps = {}) {
+  const parts = Number(segments);
+  if (!Number.isInteger(parts) || parts < 1 || parts > MAX_SMS_PARTS) throw new SmsError(400, 'invalid_segments', { message: 'Nombre de parties invalide.', maxParts: MAX_SMS_PARTS });
+  const line = await requireSmsLine(companyId, deps);
+  const cost = await smsCostFor(line, to, parts, deps);
+  const { sms } = await smsBalance(companyId, deps);
+  return { ...cost, balance: sms, enough: sms >= cost.total };
+}
+
 /**
  * Envoi d'un SMS depuis la ligne de l'entreprise.
  * @returns {Promise<{ message: object, balance: number }>}
@@ -233,20 +295,19 @@ export async function sendSms({ companyId, userId = null, to, body }, deps = {})
   if (!text) throw new SmsError(400, SMS_EMPTY);
   const seg = smsSegments(text);
   if (text.length > MAX_SMS_CHARS || seg.parts > MAX_SMS_PARTS) throw new SmsError(400, SMS_TOO_LONG, { maxParts: MAX_SMS_PARTS });
-  // Même indicatif pays que la ligne, jamais un numéro court ou surtaxé (règle des appels sortants).
-  const linePrefix = countryPrefixOf(toStrictE164(line.phoneNumber));
-  const dest = checkDestination(to, linePrefix ? [linePrefix] : [], { lineCountry: linePrefix });
-  if (!dest.ok) throw new SmsError(422, dest.code, { reason: dest.reason, message: dest.message, messageEn: dest.messageEn, messageEs: dest.messageEs, messageAr: dest.messageAr, ...(dest.lineCountry ? { lineCountry: dest.lineCountry } : {}) });
   const parts = seg.parts;
-  const wallet = await debitSms(companyId, parts, deps);
+  const cost = await smsCostFor(line, to, parts, deps);
+  const dest = { to: cost.to };
+  const wallet = await debitSms(companyId, cost.total, deps);
   if (!wallet) {
     const { sms, purchasedSms } = await smsBalance(companyId, deps);
-    throw new SmsError(402, SMS_BALANCE_EMPTY, { balance: sms, needed: parts, firstSend: purchasedSms === 0 });
+    throw new SmsError(402, SMS_BALANCE_EMPTY, { balance: sms, needed: cost.total, ratePerPart: cost.ratePerPart, firstSend: purchasedSms === 0, ...(sms > 0 ? insufficientTexts(cost.total, sms) : {}) });
   }
   const { SmsMessage } = await models(deps);
   const msg = await SmsMessage.create({
     companyId: oid(companyId), lineId: line._id, lineNumber: line.phoneNumber, counterpart: dest.to, direction: 'outbound',
-    body: text, encoding: seg.encoding, parts, status: 'queued', sentBy: userId ? String(userId) : null, charged: parts,
+    body: text, encoding: seg.encoding, parts, status: 'queued', sentBy: userId ? String(userId) : null, charged: cost.total,
+    ratePerPart: cost.ratePerPart, destinationIso: cost.destinationIso,
   });
   if (dest.to.startsWith('+1')) console.warn(`${SMS_TAG} envoi vers +1 depuis ${maskNumber(line.phoneNumber)} : enregistrement A2P 10DLC non confirmé, l'opérateur peut filtrer le message.`);
   try {
