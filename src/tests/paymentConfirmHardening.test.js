@@ -247,3 +247,32 @@ test('verrou récent détenu par un autre traitement : pas de second crédit sim
   payment.status = 'succeeded'; payment.fulfillClaimedAt = new Date();
   assert.equal((await confirm({ paymentId: P1 })).code, 200); assert.equal(minutes.saves, 0);
 });
+
+// --- Webhook checkout.session.completed aligné sur /confirm (29/11/2026) ----------------------------------------------------
+// Avant tout crédit : session de CE paiement, payment_status « paid », même montant et même devise (stripeSessionMismatch).
+const hook = (over = {}) => fulfillStripeCheckoutSessionPayment({ ...session(), mode: 'payment', metadata: { purpose: 'minutes_purchase' }, ...over });
+
+test('webhook : session conforme (payée, même montant, même devise) -> crédité une fois', async () => {
+  const r = await hook();
+  assert.equal(r.fulfilled, true); assert.equal(payment.status, 'succeeded'); assert.equal(minutes.saves, 1);
+});
+
+test('webhook : montant différent -> rien n\'est crédité, paiement laissé tel quel', async () => {
+  const r = await hook({ amount_total: 100 });
+  assert.equal(r.skipped, true); assert.match(r.reason, /amount/); assert.equal(payment.status, 'pending'); assert.equal(credited(), false);
+});
+
+test('webhook : devise différente (ex. £ au lieu de €) -> rien n\'est crédité', async () => {
+  const r = await hook({ currency: 'gbp' });
+  assert.equal(r.skipped, true); assert.match(r.reason, /currency/); assert.equal(payment.status, 'pending'); assert.equal(credited(), false);
+});
+
+test('webhook : session « complete » mais non payée (payment_status unpaid) -> rien n\'est crédité', async () => {
+  const r = await hook({ payment_status: 'unpaid' });
+  assert.equal(r.skipped, true); assert.equal(payment.status, 'pending'); assert.equal(credited(), false);
+});
+
+test('webhook : session d\'un autre paiement -> rien n\'est crédité', async () => {
+  const r = await hook({ id: 'cs_2', client_reference_id: P1 });
+  assert.equal(r.skipped, true); assert.equal(payment.status, 'pending'); assert.equal(credited(), false);
+});
