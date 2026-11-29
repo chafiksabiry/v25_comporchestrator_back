@@ -1,12 +1,13 @@
 import mongoose from 'mongoose';
 import {
   TRAVELER_DAYS, TRAVELER_DURATION_MS, TRAVELER_INCLUDED_TOKENS, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_TIER,
-  offerCurrency, travelerNumberCountry, travelerPriceFor, travelerVisaRequired,
+  gbMobileTravelerEnabled, isLondonGeographicNumber, offerCurrency, travelerNumberCountry, travelerPriceFor, travelerVisaRequired,
 } from './nomadOffers.js';
 import { callcenterTierFromMetadata } from './callcenterTier.js';
 
 /**
- * NOMAD Traveler (décisions du fondateur du 26/11/2026) : numéro temporaire des États-Unis, du Canada, du Royaume-Uni (mobiles +447)
+ * NOMAD Traveler (décisions du fondateur du 26/11/2026) : numéro temporaire des États-Unis, du Canada, du Royaume-Uni (fixes de Londres
+ * +44 20 depuis le 29/11 ; mobiles +447 seulement avec le dossier Twilio « mobile »)
  * ou de France, 9,99 (€/$/£) en paiement UNIQUE Stripe, 30 minutes incluses, 21 jours depuis l'activation puis résiliation automatique.
  *
  * Réutilise les mécanismes de NOMAD sans abonnement Stripe :
@@ -156,17 +157,26 @@ export async function ensureTravelerPlan() {
   );
 }
 
-/** Numéros proposés pour un pays Traveler : US/CA locaux, mobiles britanniques +447 (jamais +4470), France géographique (+33 1 à 5). */
+/**
+ * Numéros proposés pour un pays Traveler : US/CA locaux, Royaume-Uni fixes de Londres +44 20 (catalogue « local » GB de Twilio,
+ * `contains: "+4420"`, dossier GB « local » approuvé joint à l'achat ; sans SMS) et mobiles +447 seulement si le dossier « mobile »
+ * est configuré (gbMobileTravelerEnabled, jamais +4470), France géographique (+33 1 à 5) et +339.
+ */
 export async function searchTravelerNumbers(countryRaw, { limit = 30, service, locality = '' } = {}) {
   const cc = String(countryRaw || '').trim().toUpperCase() === 'UK' ? 'GB' : String(countryRaw || '').trim().toUpperCase();
   if (!TRAVELER_NUMBER_COUNTRIES.includes(cc)) throw new TravelerError(400, 'TRAVELER_COUNTRY_NOT_ALLOWED', undefined, { countries: [...TRAVELER_NUMBER_COUNTRIES] });
   const svc = service || (await import('./phoneNumberService.js')).phoneNumberService;
   const size = Math.min(Math.max(Number(limit) || 30, 10), 50);
   let rows = [];
-  // Ville cherchée (même champ « Ville » que NOMAD) : États-Unis et Canada seulement (les mobiles britanniques n'ont pas de ville).
+  // Ville cherchée (même champ « Ville » que NOMAD) : États-Unis et Canada seulement (Royaume-Uni : Londres uniquement).
   const city = String(locality || '').trim().slice(0, 60);
   if (cc === 'GB') {
-    rows = await svc.twilioClient.availablePhoneNumbers('GB').mobile.list({ voiceEnabled: true, pageSize: 50, limit: 50 });
+    rows = await svc.twilioClient.availablePhoneNumbers('GB').local.list({ voiceEnabled: true, contains: '+4420', pageSize: 50, limit: 50 });
+    if (gbMobileTravelerEnabled()) {
+      try {
+        rows = [...(rows || []), ...((await svc.twilioClient.availablePhoneNumbers('GB').mobile.list({ voiceEnabled: true, pageSize: 50, limit: 50 })) || [])];
+      } catch (e) { console.warn(`${TAG} mobiles +447 indisponibles :`, e?.message || e); }
+    }
   } else if (cc === 'FR') {
     rows = await svc.searchTwilioNumbers({ countryCode: 'FR', limit: 50 });
   } else {
@@ -176,7 +186,18 @@ export async function searchTravelerNumbers(countryRaw, { limit = 30, service, l
     .filter((n) => travelerNumberCountry(n.phoneNumber) === cc)
     .slice(0, size)
     // Capacité SMS lue chez Twilio (« SMS offerts » / « Sans SMS », 28/11/2026) ; France : +339 avec SMS en plus des géographiques.
-    .map((n) => ({ phoneNumber: n.phoneNumber, country: cc, locality: n.locality || null, region: n.region || null, type: cc === 'GB' ? 'mobile' : 'local', sms: Boolean(n.sms ?? n.capabilities?.sms ?? n.capabilities?.SMS) }));
+    // Fixes de Londres : jamais de SMS (sms:false, quoi que dise le catalogue).
+    .map((n) => {
+      const londonFixed = cc === 'GB' && isLondonGeographicNumber(n.phoneNumber);
+      return {
+        phoneNumber: n.phoneNumber,
+        country: cc,
+        locality: n.locality || null,
+        region: n.region || null,
+        type: cc === 'GB' && !londonFixed ? 'mobile' : 'local',
+        sms: londonFixed ? false : Boolean(n.sms ?? n.capabilities?.sms ?? n.capabilities?.SMS),
+      };
+    });
 }
 
 /** Le numéro est-il encore proposé à la vente (ou libre dans le stock HARX) ? Lecture impossible : `unknown`. */
@@ -190,7 +211,8 @@ export async function travelerNumberAvailable(phoneNumber, { service } = {}) {
   } catch { /* stock illisible : on regarde le catalogue */ }
   try {
     const contains = phoneNumber.replace(/\D/g, '').slice(-9);
-    const types = country === 'GB' ? ['mobile'] : ['local'];
+    // Fixe de Londres (+44 20) : catalogue « local » ; mobile +447 (dossier « mobile » configuré) : catalogue des mobiles.
+    const types = country === 'GB' && !isLondonGeographicNumber(phoneNumber) ? ['mobile'] : ['local'];
     const peers = country === 'US' || country === 'CA' ? ['US', 'CA'] : [country];
     for (const cc of peers) {
       for (const type of types) {
