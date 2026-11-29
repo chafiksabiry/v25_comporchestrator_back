@@ -66,5 +66,25 @@ test('rapport complet : uniquement des lectures (list/fetch), SID masqués, vale
   assert.match(out, /MANQUANTS=business_registration_identifier\/business_registration_number\/business_website\/last_name\/phone_number\/business_identity\/is_subassigned\/comments/);
   assert.match(out, /réutilisable \(type utility_bill/);
   assert.match(out, /dossiers GB mobile déjà sur le compte : aucun/);
+  assert.match(out, /dossier GB mobile RETENU : aucun/);
   assert.ok(out.endsWith('fin'));
+});
+
+test('rapport : dossier GB mobile approuvé retenu (nom, statut, SID masqué) et recherche Traveler UK (+44 20 / +447)', async () => {
+  const { resetGbMobileBundleCache } = await import('../services/gbMobileBundle.js');
+  resetGbMobileBundleCache();
+  const mob = { sid: 'BU0000000000000000000000000000ab12', friendlyName: 'United Kingdom: Mobile - My first Twilio account', status: 'twilio-approved', regulationSid: regulation.sid };
+  const rc = {
+    bundles: Object.assign(() => ({ itemAssignments: { list: async () => [] } }), { list: async () => [mob] }),
+    regulations: Object.assign(() => ({ fetch: async () => ({}) }), { list: async () => [regulation] }),
+    endUsers: () => ({ fetch: async () => ({}) }),
+    supportingDocuments: () => ({ fetch: async () => ({}) }),
+  };
+  const lines = [];
+  await R.logGbMobileBundleReport({ twilioClient: { numbers: { v2: { regulatoryCompliance: rc } } }, searchTraveler: async () => [{ phoneNumber: '+442079460958', sms: false }, { phoneNumber: '+447426780951', sms: true }], log: (l) => lines.push(l) });
+  const out = lines.join('\n');
+  assert.match(out, /RETENU : …ab12 « United Kingdom: Mobile - My first Twilio account » statut=twilio-approved source=api adresse=aucune/);
+  assert.match(out, /1 fixe\(s\) \+44 20, 1 mobile\(s\) \+447 \(ex\. \+447426780951, sms=true\)/);
+  assert.doesNotMatch(out, /BU0000000000000000000000000000ab12/);
+  resetGbMobileBundleCache();
 });

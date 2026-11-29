@@ -1,4 +1,5 @@
 import { EU_COUNTRY_CODES } from './euCountries.js';
+import { gbMobileBundleCached } from './gbMobileBundle.js';
 import { INCLUDED_MINUTES_BY_TIER } from './callcenterTier.js';
 import { callingInfoOf, isPremiumRate, toStrictE164 } from './outboundDestinations.js';
 
@@ -95,12 +96,13 @@ export const isLondonGeographicNumber = (e164) => /^\+4420\d{8}$/.test(String(e1
 const isUkMobile = (e164) => /^\+447[1-9]\d{8}$/.test(String(e164 || ''));
 
 /**
- * Interrupteur UNIQUE des mobiles britanniques +447 dans NOMAD Traveler (décision du 29/11/2026) : Twilio refuse leur achat sans
- * dossier « United Kingdom: Mobile - Business » (21649). Tant que TWILIO_GB_MOBILE_BUNDLE_SID est vide, Traveler UK propose les
- * fixes de Londres (+44 20) ; dès qu'il est renseigné, les +447 redeviennent proposables (recherche, garde, revérification, achat).
- * Lu à chaque appel (jamais figé au démarrage).
+ * Interrupteur UNIQUE des mobiles britanniques +447 dans NOMAD Traveler (décisions des 29/11/2026) : Twilio refuse leur achat sans
+ * dossier « United Kingdom: Mobile - Business » (21649). Les +447 sont proposables dès qu'un dossier GB mobile est connu :
+ * TWILIO_GB_MOBILE_BUNDLE_SID (prioritaire) ou dossier `twilio-approved` GB / mobile / business trouvé par l'API (gbMobileBundle.js,
+ * cache 1 h ; les chemins asynchrones de Traveler le rafraîchissent avant de lire cet interrupteur). Les fixes de Londres (+44 20)
+ * restent proposés dans tous les cas.
  */
-export const gbMobileTravelerEnabled = (env = process.env) => Boolean(String(env?.TWILIO_GB_MOBILE_BUNDLE_SID || '').trim());
+export const gbMobileTravelerEnabled = (env = process.env) => Boolean(gbMobileBundleCached(env));
 
 /**
  * Numéro autorisé pour NOMAD Traveler : +1 des États-Unis ou du Canada (jamais les Caraïbes ni un numéro surtaxé), fixe de Londres

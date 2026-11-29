@@ -84,7 +84,7 @@ export function findExistingGbMobileBundle(bundles, gbMobileRegulationSids = [])
   return (bundles || []).filter((b) => regs.has(b.regulationSid) || /GB[\s_-]*MOBILE|UK[\s_-]*MOBILE/i.test(String(b.friendlyName || '')));
 }
 
-export async function logGbMobileBundleReport({ twilioClient: c, sourceBundleSid = '', log = console.log } = {}) {
+export async function logGbMobileBundleReport({ twilioClient: c, sourceBundleSid = '', searchTraveler = null, log = console.log } = {}) {
   const P = GB_MOBILE_LOG_PREFIX;
   try {
     const rc = c.numbers.v2.regulatoryCompliance;
@@ -145,6 +145,14 @@ export async function logGbMobileBundleReport({ twilioClient: c, sourceBundleSid
       for (const d of cmp.documents) log(`${P} COMPARAISON pièce « ${d.requirement} » : ${d.reusable ? `réutilisable (type ${d.reusable.type}, statut ${d.reusable.status || '?'}${d.reusable.missingFields.length ? `, champs manquants ${d.reusable.missingFields.join('/')}` : ''})` : 'AUCUNE pièce du dossier source n\'est d\'un type accepté'}`);
     }
     if (!regs.length) log(`${P} aucune règle GB mobile business lue`);
+    // Dossier GB mobile RETENU pour l'achat d'un +447 et l'interrupteur Traveler (variable prioritaire, sinon dossier approuvé lu ici).
+    const { resolveGbMobileBundle } = await import('./gbMobileBundle.js');
+    const chosen = await resolveGbMobileBundle({ twilioClient: c, force: true });
+    log(`${P} dossier GB mobile RETENU : ${chosen ? `${maskSid(chosen.bundleSid)}${chosen.friendlyName ? ` « ${String(chosen.friendlyName).slice(0, 60)} »` : ''} statut=${chosen.status || '?'} source=${chosen.source} adresse=${chosen.addressSid ? maskSid(chosen.addressSid) : 'aucune'}` : 'aucun (les +447 restent fermés à Traveler)'}`);
+    if (searchTraveler) {
+      const rows = await safe('recherche Traveler UK', () => searchTraveler('GB'), log);
+      if (rows) log(`${P} recherche Traveler UK (catalogue, rien de réservé) : ${rows.filter((r) => r.phoneNumber.startsWith('+4420')).length} fixe(s) +44 20, ${rows.filter((r) => r.phoneNumber.startsWith('+447')).length} mobile(s) +447${rows.find((r) => r.phoneNumber.startsWith('+447')) ? ` (ex. ${rows.find((r) => r.phoneNumber.startsWith('+447')).phoneNumber}, sms=${rows.find((r) => r.phoneNumber.startsWith('+447')).sms})` : ''}`);
+    }
     log(`${P} fin`);
   } catch (e) {
     log(`${P} échec : ${String(e?.message || e).slice(0, 200)}`);
