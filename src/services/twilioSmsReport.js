@@ -1,12 +1,15 @@
 import { hostOf, isHarxApiHost, ownApiHost, PRODUCTION_API_HOST } from './inboundWebhook.js';
 import { maskSid } from './twilioCapabilitiesReport.js';
+import { PRICE_SAMPLE_COUNTRIES, outboundSmsPrices, smsRatePerPart } from './smsPricing.js';
 
 /**
  * Diagnostic SMS en LECTURE SEULE du compte Twilio (maquette SMS du 28/11/2026), activé au démarrage avec LOG_TWILIO_SMS=1 seulement :
  *  - A2P 10DLC (États-Unis) : enregistrements de marque (brand registrations), services de messagerie, campagnes (usAppToPerson) et
  *    numéros rattachés à chaque service ;
  *  - numéros du compte qui ont les SMS : environnement de leur voix (recette / production / autre / vide) et de leur smsUrl ;
- *  - catalogue : nombre de numéros proposés avec SMS (France +339, Royaume-Uni mobile +447), sans rien réserver.
+ *  - catalogue : nombre de numéros proposés avec SMS (France +339, Royaume-Uni mobile +447), sans rien réserver ;
+ *  - prix Twilio des SMS sortants (29/11/2026, SMS vers un autre pays) pour la ligne US et les destinations fréquentes, avec le nombre de
+ *    SMS du solde que la règle proposée décompterait par partie depuis une ligne US ; géopermissions SMS du compte pour ces pays.
  * Seulement des GET : rien n'est créé, acheté, modifié ni envoyé ; aucun frais. Les SID sont masqués (4 derniers caractères).
  */
 export const SMS_LOG_PREFIX = '[twilio-sms]';
@@ -25,10 +28,46 @@ const safe = async (label, fn, log) => {
   try { return await fn(); } catch (e) { log(`${SMS_LOG_PREFIX} ${label} illisible : ${e?.status || ''} ${String(e?.message || e).slice(0, 160)}`); return null; }
 };
 
+/** Ligne de journal d'un pays : prix min / max (hors numéros courts), par type d'émetteur, et SMS décomptés depuis une ligne au prix `refMin`. */
+export function formatPriceLine(summary, { refMin = null, refIso = 'US' } = {}) {
+  const types = Object.entries(summary.byType).map(([t, v]) => `${t}=${v.min === v.max ? v.min : `${v.min}-${v.max}`}`).join(' ');
+  const rate = summary.iso === refIso ? 1 : smsRatePerPart(refMin, summary.max);
+  return `${SMS_LOG_PREFIX} prix SMS sortant ${summary.iso || '?'} : min=${summary.min ?? '?'} max=${summary.max ?? '?'} ${summary.unit || ''} opérateurs=${summary.carriers} [${types || '-'}] -> depuis une ligne ${refIso} : ${rate ?? '?'} SMS par partie`;
+}
+
+/** Prix sortants (lecture seule) des pays relevés ; la référence est le prix le plus bas des États-Unis. */
+export async function logSmsPrices({ c, log, countries = PRICE_SAMPLE_COUNTRIES }) {
+  const rows = [];
+  for (const iso of countries) {
+    const country = await safe(`prix SMS ${iso}`, () => c.pricing.v1.messaging.countries(iso).fetch(), log);
+    if (country) rows.push(outboundSmsPrices(country));
+  }
+  const us = rows.find((r) => r.iso === 'US');
+  for (const r of rows) log(formatPriceLine(r, { refMin: us?.min ?? null }));
+  return rows;
+}
+
+/** Géopermissions SMS du compte (lecture seule, `accounts.v1.messagingGeopermissions`), pays par pays ; API absente : signalé. */
+export async function logSmsGeoPermissions({ c, log, countries = PRICE_SAMPLE_COUNTRIES }) {
+  const api = c?.accounts?.v1?.messagingGeopermissions;
+  if (!api || typeof api.fetch !== 'function') { log(`${SMS_LOG_PREFIX} géopermissions SMS : API absente de cette version du SDK Twilio`); return null; }
+  const out = {};
+  for (const iso of countries) {
+    const r = await safe(`géopermission SMS ${iso}`, () => api.fetch({ countryCode: iso }), log);
+    const list = Array.isArray(r?.permissions) ? r.permissions : [];
+    const p = list.find((x) => String(x?.country_code || x?.countryCode || '').toUpperCase() === iso) || list[0];
+    out[iso] = p ? p.enabled === true : null;
+  }
+  log(`${SMS_LOG_PREFIX} géopermissions SMS : ${Object.entries(out).map(([k, v]) => `${k}=${v === true ? 'oui' : v === false ? 'non' : '?'}`).join(' ')}`);
+  return out;
+}
+
 export async function logTwilioSmsReport({ twilioClient: c, log = console.log } = {}) {
   try {
     const own = ownApiHost();
     log(`${SMS_LOG_PREFIX} lecture seule (aucune création, aucun envoi, aucun frais) ; cet environnement : ${own || '(inconnu)'}`);
+    await logSmsPrices({ c, log });
+    await logSmsGeoPermissions({ c, log });
     const brands = await safe('brand registrations', () => c.messaging.v1.brandRegistrations.list({ limit: 50 }), log);
     if (brands) {
       log(`${SMS_LOG_PREFIX} A2P 10DLC : ${brands.length} enregistrement(s) de marque`);
