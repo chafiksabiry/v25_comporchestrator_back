@@ -9,7 +9,7 @@ import {
   TRIAL_MAX_DIALS, TRIAL_MAX_SECONDS, TRIAL_TOKEN_TTL_S, TRIAL_VERIFIED_TTL_MS, allTrialNumbers, trialConfig, trialEnabled, trialNumberFor,
 } from '../services/trialCall/config.js';
 import { cleanDeviceId, fingerprint, ipNetwork, normalizeEmail } from '../services/trialCall/fingerprints.js';
-import { checkProspectMobile, checkTrialDestination, destinationPrefix } from '../services/trialCall/destinations.js';
+import { checkProspectMobile, checkTrialDestination, destinationPrefix, mobileCountryOf } from '../services/trialCall/destinations.js';
 import { lookupLineType, sendOtpSms, smsBody, verifyTurnstile } from '../services/trialCall/providers.js';
 import {
   announceTwiml, buildTrialDialTwiml, callbackTokenValid, ensureTrialApp, hangupTwiml, newNonce, refusalTwiml, signTrialTicket,
@@ -160,6 +160,13 @@ export function createTrialCallController({
     if (residence && residence !== country) {
       const res = checkProspectMobile(raw, residence);
       if (res.ok) return { ...res, smsCountry: residence };
+    }
+    // Décision du fondateur du 29/11/2026 : un mobile de N'IMPORTE QUEL pays reçoit le code (celui qui prend un numéro UK n'a
+    // en général pas de mobile UK). Saisie internationale (+… ou 00…) seulement ; contrôles mobile et Lookup inchangés.
+    const intl = mobileCountryOf(raw);
+    if (intl && intl !== country && intl !== residence) {
+      const any = checkProspectMobile(raw, intl);
+      if (any.ok) return { ...any, smsCountry: intl };
     }
     return own;
   };

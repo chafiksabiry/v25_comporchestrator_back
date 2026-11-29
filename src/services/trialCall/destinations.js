@@ -56,6 +56,13 @@ export function checkProspectMobile(raw, country) {
   return { ok: true, phone: to };
 }
 
+/** Pays d'un numéro saisi au format international (+… ou 00…), '' sinon. */
+export function mobileCountryOf(raw) {
+  const s = String(raw ?? '').trim().replace(/^00/, '+');
+  if (!s.startsWith('+') || s.length > 32) return '';
+  try { return parsePhoneNumberFromString(s)?.country || ''; } catch { return ''; }
+}
+
 /** Préfixe gardé pour la détection de concentration : indicatif + 3 premiers chiffres nationaux (jamais le numéro entier). */
 export function destinationPrefix(e164) {
   const p = parsePhoneNumberFromString(String(e164 || ''));
