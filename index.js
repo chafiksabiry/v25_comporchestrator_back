@@ -115,6 +115,13 @@ mongoose.connect(config.mongodbUri, {
       .then(([{ logTwilioSmsReport }, { phoneNumberService }]) => logTwilioSmsReport({ twilioClient: phoneNumberService.twilioClient }))
       .catch((e) => console.error('[twilio-sms] :', e?.message || e));
   }
+  // Dossier Twilio « United Kingdom: Mobile - Business » (29/11/2026) : diagnostic en lecture seule des éléments du dossier GB « local »
+  // approuvé et comparaison avec la règle GB mobile : avec LOG_TWILIO_GB_MOBILE_BUNDLE=1 seulement.
+  if (String(process.env.LOG_TWILIO_GB_MOBILE_BUNDLE || '').trim() === '1') {
+    Promise.all([import('./src/services/twilioGbMobileBundleReport.js'), import('./src/services/phoneNumberService.js')])
+      .then(([{ logGbMobileBundleReport }, { phoneNumberService }]) => logGbMobileBundleReport({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid }))
+      .catch((e) => console.error('[twilio-gb-mobile] :', e?.message || e));
+  }
   // Diagnostic en lecture seule des prix / exigences Telnyx pour l'Italie : avec LOG_TELNYX_IT_PRICING=1 seulement.
   if (String(process.env.LOG_TELNYX_IT_PRICING || '').trim() === '1') {
     Promise.all([import('./src/services/telnyxItalyPricingReport.js'), import('axios')])
