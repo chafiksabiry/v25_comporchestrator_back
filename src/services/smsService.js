@@ -12,8 +12,9 @@ import { maskNumber } from './inboundWebhook.js';
  *  - Solde de SMS SÉPARÉ des minutes, 0 SMS inclus ; chaque partie envoyée décompte 1 SMS par une écriture conditionnelle atomique
  *    (jamais de solde négatif) ; les SMS reçus sont gratuits ; solde insuffisant : envoi bloqué (402 SMS_BALANCE_EMPTY).
  *  - Destinataire : tout pays « dans la limite du crédit » (décision du fondateur du 29/11/2026) ; numéros courts, surtaxés, invalides
- *    toujours bloqués (checkDestination). Même indicatif que la ligne : 1 SMS par partie ; autre indicatif : ceil(prix Twilio sortant de la
- *    destination / prix sortant du pays de la ligne) SMS par partie (smsPricing.js), prix illisible : refus SMS_DESTINATION_UNAVAILABLE.
+ *    toujours bloqués (checkDestination). Même indicatif que la ligne : 1 SMS par partie ; autre indicatif (option B du 29/11/2026) :
+ *    max(1, ceil(prix Twilio USD de la destination / (0,1667 × 0,5))) SMS par partie (smsPricing.js), prix illisible : refus
+ *    SMS_DESTINATION_UNAVAILABLE.
  *  - Un envoi refusé par Twilio (erreur à l'envoi ou statut `failed`) rend ses SMS une seule fois (`refundedAt`).
  *  - Conversations conservées par entreprise et par ligne ; le nom du contact HARX remplace le numéro.
  * Dépendances injectables (`deps`) pour les tests : modèles, client Twilio, notifications.
@@ -252,8 +253,8 @@ async function priceCacheOf(deps) {
 }
 
 /**
- * Coût d'un envoi en SMS du solde (décision du 29/11/2026) : destination contrôlée (invalide, surtaxée, inconnue : refus 422), même
- * indicatif que la ligne : 1 par partie ; sinon ceil(prix max destination / prix min pays de la ligne) par partie, prix illisible : refus.
+ * Coût d'un envoi en SMS du solde (décision du 29/11/2026, option B) : destination contrôlée (invalide, surtaxée, inconnue : refus 422),
+ * même indicatif que la ligne : 1 par partie ; sinon smsRatePerPart(prix max de la destination) par partie, prix illisible : refus.
  */
 export async function smsCostFor(line, rawTo, parts, deps = {}) {
   const lineE164 = toStrictE164(line.phoneNumber);
@@ -266,10 +267,10 @@ export async function smsCostFor(line, rawTo, parts, deps = {}) {
   let ratePerPart = 1;
   if (!sameCountry) {
     const unavailable = () => new SmsError(422, SMS_DESTINATION_UNAVAILABLE, { ...DESTINATION_UNAVAILABLE_TEXTS, ...(destinationIso ? { destinationIso } : {}) });
-    if (!lineIso || !destinationIso) throw unavailable();
+    if (!destinationIso) throw unavailable();
     const cache = await priceCacheOf(deps);
-    const [lp, dp] = await Promise.all([cache.pricesOf(lineIso), cache.pricesOf(destinationIso)]);
-    ratePerPart = smsRatePerPart(lp?.min, dp?.max);
+    const dp = await cache.pricesOf(destinationIso);
+    ratePerPart = smsRatePerPart(dp?.max, dp?.unit || 'USD');
     if (!ratePerPart) throw unavailable();
   }
   return { to: dest.to, sameCountry, lineIso, destinationIso, ratePerPart, parts, total: ratePerPart * parts };

@@ -9,7 +9,7 @@ import { PRICE_SAMPLE_COUNTRIES, outboundSmsPrices, smsRatePerPart } from './sms
  *  - numéros du compte qui ont les SMS : environnement de leur voix (recette / production / autre / vide) et de leur smsUrl ;
  *  - catalogue : nombre de numéros proposés avec SMS (France +339, Royaume-Uni mobile +447), sans rien réserver ;
  *  - prix Twilio des SMS sortants (29/11/2026, SMS vers un autre pays) pour la ligne US et les destinations fréquentes, avec le nombre de
- *    SMS du solde que la règle proposée décompterait par partie depuis une ligne US ; géopermissions SMS du compte pour ces pays.
+ *    SMS du solde décomptés par partie (option B du 29/11/2026) ; géopermissions SMS du compte pour ces pays.
  * Seulement des GET : rien n'est créé, acheté, modifié ni envoyé ; aucun frais. Les SID sont masqués (4 derniers caractères).
  */
 export const SMS_LOG_PREFIX = '[twilio-sms]';
@@ -28,22 +28,21 @@ const safe = async (label, fn, log) => {
   try { return await fn(); } catch (e) { log(`${SMS_LOG_PREFIX} ${label} illisible : ${e?.status || ''} ${String(e?.message || e).slice(0, 160)}`); return null; }
 };
 
-/** Ligne de journal d'un pays : prix min / max (hors numéros courts), par type d'émetteur, et SMS décomptés depuis une ligne au prix `refMin`. */
-export function formatPriceLine(summary, { refMin = null, refIso = 'US' } = {}) {
+/** Ligne de journal d'un pays : prix min / max (hors numéros courts), par type d'émetteur, et SMS décomptés par partie (option B). */
+export function formatPriceLine(summary, { lineIso = 'US' } = {}) {
   const types = Object.entries(summary.byType).map(([t, v]) => `${t}=${v.min === v.max ? v.min : `${v.min}-${v.max}`}`).join(' ');
-  const rate = summary.iso === refIso ? 1 : smsRatePerPart(refMin, summary.max);
-  return `${SMS_LOG_PREFIX} prix SMS sortant ${summary.iso || '?'} : min=${summary.min ?? '?'} max=${summary.max ?? '?'} ${summary.unit || ''} opérateurs=${summary.carriers} [${types || '-'}] -> depuis une ligne ${refIso} : ${rate ?? '?'} SMS par partie`;
+  const rate = summary.iso === lineIso ? 1 : smsRatePerPart(summary.max, summary.unit || 'USD');
+  return `${SMS_LOG_PREFIX} prix SMS sortant ${summary.iso || '?'} : min=${summary.min ?? '?'} max=${summary.max ?? '?'} ${summary.unit || ''} opérateurs=${summary.carriers} [${types || '-'}] -> ${rate ?? '?'} SMS par partie (option B, depuis une ligne d'un autre pays ; même pays : 1)`;
 }
 
-/** Prix sortants (lecture seule) des pays relevés ; la référence est le prix le plus bas des États-Unis. */
+/** Prix sortants (lecture seule) des pays relevés et SMS décomptés par partie selon l'option B. */
 export async function logSmsPrices({ c, log, countries = PRICE_SAMPLE_COUNTRIES }) {
   const rows = [];
   for (const iso of countries) {
     const country = await safe(`prix SMS ${iso}`, () => c.pricing.v1.messaging.countries(iso).fetch(), log);
     if (country) rows.push(outboundSmsPrices(country));
   }
-  const us = rows.find((r) => r.iso === 'US');
-  for (const r of rows) log(formatPriceLine(r, { refMin: us?.min ?? null }));
+  for (const r of rows) log(formatPriceLine(r, { lineIso: null }));
   return rows;
 }
 
