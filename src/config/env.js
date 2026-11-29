@@ -57,6 +57,10 @@ export const config = {
     .split(',').map((x) => x.trim()).filter(Boolean),
   twilioGbBundleSid: process.env.TWILIO_GB_BUNDLE_SID || '',
   twilioGbAddressSid: process.env.TWILIO_GB_ADDRESS_SID || '',
+  // Mobile britannique +447 (29/11/2026) : dossier Twilio « United Kingdom: Mobile » approuvé et, s'il en exige une, son adresse.
+  // Twilio refuse l'achat d'un +447 sans dossier (21649 « Bundle required … GB MOBILE »).
+  twilioGbMobileBundleSid: process.env.TWILIO_GB_MOBILE_BUNDLE_SID || '',
+  twilioGbMobileAddressSid: process.env.TWILIO_GB_MOBILE_ADDRESS_SID || '',
   twilioFrenchBundleSid: process.env.TWILIO_FRENCH_BUNDLE_SID || 'BUf007aeefc1a71ad9ac096a4d205563b0',
   twilioFrenchAddressSid: process.env.TWILIO_FRENCH_ADDRESS_SID || 'ADfa022505e9b0433a23c8b4f6e56cf15a',
   // Dossier « France: National - Business » (approuvé) et son adresse : requis pour les numéros que Twilio classe « national » (ex. +33 1 62 04).

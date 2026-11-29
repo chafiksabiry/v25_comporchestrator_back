@@ -787,19 +787,22 @@ class PhoneNumberService {
         ...(inbound || {}),
       };
 
-      // Mobile britannique (+447, NOMAD Traveler) : aucune exigence d'adresse chez Twilio (vérifié le 26/11) ; le dossier GB « local »
-      // ne lui correspond pas (21649) : il n'est jamais joint à un mobile.
+      // Mobile britannique (+447, NOMAD Traveler) : Twilio exige un dossier « mobile » (21649 constaté le 29/11) ; le dossier GB « local »
+      // ne lui correspond pas : chacun reçoit le sien.
       const gbLocal = phoneNumber.startsWith('+44') && !phoneNumber.startsWith('+447');
+      const gbMobile = phoneNumber.startsWith('+447');
       // France +339 (SMS, 28/11/2026) : dossier « France: National - Business » et son adresse d'abord ; en cas de refus (21649), le dossier Local.
       const frNational = isFrenchSmsNumber(phoneNumber) && Boolean(config.twilioFrenchNationalBundleSid);
       const currentBundleSid = bundleSid
         || (frNational ? config.twilioFrenchNationalBundleSid : null)
         || (phoneNumber.startsWith('+33') ? config.twilioFrenchBundleSid : null)
-        || (gbLocal ? config.twilioGbBundleSid || null : null);
+        || (gbLocal ? config.twilioGbBundleSid || null : null)
+        || (gbMobile ? config.twilioGbMobileBundleSid || null : null);
       const currentAddressSid = addressSid
         || (frNational ? config.twilioFrenchNationalAddressSid || null : null)
         || (phoneNumber.startsWith('+33') ? config.twilioFrenchAddressSid : null)
-        || (gbLocal ? config.twilioGbAddressSid || null : null);
+        || (gbLocal ? config.twilioGbAddressSid || null : null)
+        || (gbMobile ? config.twilioGbMobileAddressSid || null : null);
 
       // Fail early (before Twilio IncomingPhoneNumbers.create) when the
       // configured FR bundle is not a "local" regulation — same 21649 Twilio
