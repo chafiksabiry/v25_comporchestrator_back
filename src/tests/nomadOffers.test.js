@@ -169,11 +169,11 @@ test('Traveler UK, recherche : fixes de Londres (catalogue « local », contains
   ]);
 }));
 
-test('Traveler UK, recherche avec dossier « mobile » : Londres puis mobiles +447 (avec SMS), jamais +4470', () => withGbMobile('BUgbmobile0000000000000000000000002', async () => {
+test('Traveler UK, recherche avec dossier « mobile » : fixes de Londres et mobiles +447 (avec SMS) alternés, jamais +4470', () => withGbMobile('BUgbmobile0000000000000000000000002', async () => {
   const calls = [];
   const rows = await T.searchTravelerNumbers('GB', { service: fakeTwilio(ukCatalog, calls) });
   assert.deepEqual(calls.map((c) => c.type), ['local', 'mobile']);
-  assert.deepEqual(rows.map((r) => [r.phoneNumber, r.type, r.sms]), [['+442079460958', 'local', false], ['+442038080000', 'local', false], ['+447700900101', 'mobile', true]]);
+  assert.deepEqual(rows.map((r) => [r.phoneNumber, r.type, r.sms]), [['+442079460958', 'local', false], ['+447700900101', 'mobile', true], ['+442038080000', 'local', false]]);
 }));
 
 test('Traveler UK, revérification avant paiement : fixe de Londres cherché dans le catalogue « local » ; +447 refusé sans dossier « mobile »', () => withGbMobile('', async () => {
