@@ -202,7 +202,7 @@ test('Traveler UK, achat après paiement : fixe de Londres acheté une fois ; mo
     const r = await T.purchaseTravelerNumber({ _id: 'p1', companyId: 'c1', currency: 'GBP', meta: { chosenNumber: { phoneNumber: '+442079460958', country: 'GB' } } }, { purchase });
     assert.equal(r.status, 'purchased');
     assert.deepEqual(bought, [{ phoneNumber: '+442079460958', companyId: 'c1', currency: 'GBP' }]);
-    const refused = await T.purchaseTravelerNumber({ _id: 'p2', companyId: 'c1', currency: 'GBP', meta: { chosenNumber: { phoneNumber: '+447700900123', country: 'GB' } } }, { purchase });
+    const refused = await T.purchaseTravelerNumber({ _id: 'p2', companyId: 'c1', currency: 'GBP', meta: { chosenNumber: { phoneNumber: '+447700900123', country: 'GB' } } }, { purchase, resolveGbMobile: async () => null });
     assert.deepEqual(refused, { status: 'failed', code: 'TRAVELER_NUMBER_NOT_ALLOWED' });
     assert.equal(bought.length, 1);
   } finally { CompanyPayment.findOneAndUpdate = origFind; CompanyPayment.updateOne = origUpd; }
@@ -269,7 +269,7 @@ test('Traveler, visa pour la France : visa Schengen accepté (autre pays Schenge
 test('Traveler, garde du paiement : numéro hors pays, abonnement en cours, identité, pièces absentes ou refusées, visa manquant', async () => {
   const now = () => Date.parse('2026-11-26T12:00:00Z');
   const doc = { status: 'approved', departAt: new Date('2026-12-01'), returnAt: new Date('2026-12-20') };
-  const deps = (over = {}) => ({ now, verifiedIdentity: async () => ({ verified: true, nationality: 'FR' }), documentOf: async () => doc, liveSubscriptions: async () => [], ...over });
+  const deps = (over = {}) => ({ now, resolveGbMobile: async () => null, verifiedIdentity: async () => ({ verified: true, nationality: 'FR' }), documentOf: async () => doc, liveSubscriptions: async () => [], ...over });
   const gate = (n, d) => T.travelerPaymentGate('c1', { chosenNumber: { phoneNumber: n } }, d);
   assert.deepEqual(await gate('+442079460958', deps()), { ok: true, chosen: { phoneNumber: '+442079460958', country: 'GB' } });
   await withGbMobile('', async () => assert.equal((await gate('+447700900123', deps())).body.code, 'TRAVELER_NUMBER_NOT_ALLOWED', 'mobile +447 sans dossier « mobile »'));
