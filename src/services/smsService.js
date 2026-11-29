@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
+import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import { smsSegments, MAX_SMS_PARTS } from './smsSegments.js';
 import { COUNTRY_CATALOG, callingInfoOf, checkDestination, countryPrefixOf, toStrictE164 } from './outboundDestinations.js';
-import { defaultPriceCache, smsRatePerPart } from './smsPricing.js';
 import { smsStatusCallbackUrl, syncLineSms } from './smsLine.js';
 import { maskNumber } from './inboundWebhook.js';
 
@@ -11,10 +11,11 @@ import { maskNumber } from './inboundWebhook.js';
  *    Twilio annonce `capabilities.sms` pour ce numéro (« SMS offerts ») ; sinon « Sans SMS » : appels seulement.
  *  - Solde de SMS SÉPARÉ des minutes, 0 SMS inclus ; chaque partie envoyée décompte 1 SMS par une écriture conditionnelle atomique
  *    (jamais de solde négatif) ; les SMS reçus sont gratuits ; solde insuffisant : envoi bloqué (402 SMS_BALANCE_EMPTY).
- *  - Destinataire : tout pays « dans la limite du crédit » (décision du fondateur du 29/11/2026) ; numéros courts, surtaxés, invalides
- *    toujours bloqués (checkDestination). Même indicatif que la ligne : 1 SMS par partie ; autre indicatif (option B du 29/11/2026) :
- *    max(1, ceil(prix Twilio USD de la destination / (0,1667 × 0,5))) SMS par partie (smsPricing.js), prix illisible : refus
- *    SMS_DESTINATION_UNAVAILABLE.
+ *  - Destinataire : MÊME PAYS que la ligne uniquement (décision du fondateur du 29/11/2026, soir : « un numéro n'envoie de SMS que vers
+ *    les numéros du même pays » ; remplace l'option B « autre pays dans la limite du crédit » de la PR #317). Autre pays : refus 422
+ *    SMS_COUNTRY_MISMATCH avant tout appel Twilio et sans débit. Pays EXACT (libphonenumber-js, repli sur la table des indicatifs) :
+ *    +1 États-Unis et +1 Canada sont deux pays différents (US ≠ CA). Numéros courts, surtaxés, invalides toujours bloqués
+ *    (checkDestination). 1 SMS du solde par partie.
  *  - Un envoi refusé par Twilio (erreur à l'envoi ou statut `failed`) rend ses SMS une seule fois (`refundedAt`).
  *  - Conversations conservées par entreprise et par ligne ; le nom du contact HARX remplace le numéro.
  * Dépendances injectables (`deps`) pour les tests : modèles, client Twilio, notifications.
@@ -27,6 +28,7 @@ export const SMS_EMPTY = 'SMS_EMPTY';
 export const SMS_TOO_LONG = 'SMS_TOO_LONG';
 export const SMS_SEND_FAILED = 'SMS_SEND_FAILED';
 export const SMS_DESTINATION_UNAVAILABLE = 'SMS_DESTINATION_UNAVAILABLE';
+export const SMS_COUNTRY_MISMATCH = 'SMS_COUNTRY_MISMATCH';
 export const MAX_SMS_CHARS = 1600;
 
 export const SMS_MESSAGES = Object.freeze({
@@ -55,6 +57,32 @@ export function insufficientTexts(needed, balance) {
   };
 }
 const ALL_PREFIXES = COUNTRY_CATALOG.map((c) => c.prefix);
+
+/**
+ * Pays exact (ISO 3166-1 alpha-2) d'un numéro E.164 : libphonenumber-js (distingue US / CA / Caraïbes sous +1), sinon la table des
+ * indicatifs (callingInfoOf) ; null si indéterminé. +1 (US et CA distincts, décision du fondateur du 29/11/2026) : seulement
+ * libphonenumber-js, jamais deviné : pays indéterminé -> null -> envoi refusé.
+ */
+export function smsCountryOf(e164) {
+  try {
+    const c = parsePhoneNumberFromString(String(e164 || ''))?.country;
+    if (c) return c;
+  } catch { /* repli ci-dessous */ }
+  if (String(e164 || '').startsWith('+1')) return null;
+  return callingInfoOf(e164).countryIso || null;
+}
+
+const regionName = (iso, lang) => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(iso) || iso; } catch { return iso; } };
+/** Refus « autre pays » (SMS même pays uniquement) dans les 4 langues du portail, avec le pays de la ligne. */
+export function countryMismatchTexts(lineIso) {
+  const n = (lang) => (lineIso ? regionName(lineIso, lang) : '');
+  return {
+    message: lineIso ? `Ce numéro ne peut envoyer des SMS que vers des numéros du même pays : ${n('fr')}. Aucun SMS n’a été décompté.` : 'Ce numéro ne peut envoyer des SMS que vers des numéros du même pays. Aucun SMS n’a été décompté.',
+    messageEn: lineIso ? `This number can only text numbers in the same country: ${n('en')}. No SMS was deducted.` : 'This number can only text numbers in the same country. No SMS was deducted.',
+    messageEs: lineIso ? `Este número solo puede enviar SMS a números del mismo país: ${n('es')}. No se ha descontado ningún SMS.` : 'Este número solo puede enviar SMS a números del mismo país. No se ha descontado ningún SMS.',
+    messageAr: lineIso ? `يمكن لهذا الرقم إرسال الرسائل القصيرة إلى أرقام من البلد نفسه فقط: ${n('ar')}. لم يُخصم أي رسالة.` : 'يمكن لهذا الرقم إرسال الرسائل القصيرة إلى أرقام من البلد نفسه فقط. لم يُخصم أي رسالة.',
+  };
+}
 
 export class SmsError extends Error {
   constructor(status, code, extra = {}) {
@@ -180,7 +208,7 @@ export async function contactNames(companyId, numbers, deps = {}) {
 /** État SMS de l'entreprise (portail, app) : ligne, capacité, solde, non-lus. */
 export async function smsStatus(companyId, deps = {}) {
   const line = await smsLineOf(companyId, deps);
-  if (!line) return { available: false, line: null, balance: 0, purchasedSms: 0, unread: 0, countryPrefix: null };
+  if (!line) return { available: false, line: null, balance: 0, purchasedSms: 0, unread: 0, countryPrefix: null, countryIso: null };
   const sms = await lineHasSms(line, deps);
   const { sms: balance, purchasedSms } = await smsBalance(companyId, deps);
   const { SmsMessage } = await models(deps);
@@ -192,6 +220,8 @@ export async function smsStatus(companyId, deps = {}) {
     purchasedSms,
     unread,
     countryPrefix: countryPrefixOf(toStrictE164(line.phoneNumber)) || null,
+    // SMS même pays uniquement (29/11/2026) : pays exact de la ligne (US ≠ CA), pour griser « Envoyer » vers un autre pays.
+    countryIso: smsCountryOf(toStrictE164(line.phoneNumber)),
   };
 }
 
@@ -247,43 +277,45 @@ export async function markConversationRead(companyId, counterpartRaw, deps = {})
   return { updated: r.modifiedCount ?? r.nModified ?? 0 };
 }
 
-async function priceCacheOf(deps) {
-  if (deps.priceCache) return deps.priceCache;
-  return defaultPriceCache(await twilioOf(deps));
+/** Même pays que la ligne : pays exact si les deux sont connus, sinon même indicatif (jamais « +1 » seul : US ≠ CA). */
+export function sameSmsCountry(lineE164, toE164) {
+  const lineIso = smsCountryOf(lineE164);
+  const destinationIso = smsCountryOf(toE164);
+  if (lineIso && destinationIso) return { same: lineIso === destinationIso, lineIso, destinationIso };
+  const lp = countryPrefixOf(lineE164);
+  return { same: Boolean(lp) && lp !== '+1' && countryPrefixOf(toE164) === lp, lineIso, destinationIso };
 }
 
 /**
- * Coût d'un envoi en SMS du solde (décision du 29/11/2026, option B) : destination contrôlée (invalide, surtaxée, inconnue : refus 422),
- * même indicatif que la ligne : 1 par partie ; sinon smsRatePerPart(prix max de la destination) par partie, prix illisible : refus.
+ * Coût d'un envoi en SMS du solde (SMS même pays uniquement, 29/11/2026) : destination contrôlée (invalide, surtaxée, inconnue : refus
+ * 422), autre pays que la ligne : refus 422 SMS_COUNTRY_MISMATCH ; sinon 1 SMS par partie. Aucun appel Twilio, aucun débit.
  */
-export async function smsCostFor(line, rawTo, parts, deps = {}) {
+export async function smsCostFor(line, rawTo, parts) {
   const lineE164 = toStrictE164(line.phoneNumber);
-  const linePrefix = countryPrefixOf(lineE164);
   const dest = checkDestination(rawTo, ALL_PREFIXES);
   if (!dest.ok) throw new SmsError(422, dest.code, { reason: dest.reason, message: dest.message, messageEn: dest.messageEn, messageEs: dest.messageEs, messageAr: dest.messageAr });
-  const lineIso = callingInfoOf(lineE164).countryIso;
-  const destinationIso = callingInfoOf(dest.to).countryIso;
-  const sameCountry = Boolean(linePrefix) && countryPrefixOf(dest.to) === linePrefix;
-  let ratePerPart = 1;
-  if (!sameCountry) {
-    const unavailable = () => new SmsError(422, SMS_DESTINATION_UNAVAILABLE, { ...DESTINATION_UNAVAILABLE_TEXTS, ...(destinationIso ? { destinationIso } : {}) });
-    if (!destinationIso) throw unavailable();
-    const cache = await priceCacheOf(deps);
-    const dp = await cache.pricesOf(destinationIso);
-    ratePerPart = smsRatePerPart(dp?.max, dp?.unit || 'USD');
-    if (!ratePerPart) throw unavailable();
-  }
-  return { to: dest.to, sameCountry, lineIso, destinationIso, ratePerPart, parts, total: ratePerPart * parts };
+  const { same, lineIso, destinationIso } = sameSmsCountry(lineE164, dest.to);
+  if (!same) throw new SmsError(422, SMS_COUNTRY_MISMATCH, { ...countryMismatchTexts(lineIso), lineIso, destinationIso, to: dest.to });
+  return { to: dest.to, sameCountry: true, lineIso, destinationIso, ratePerPart: 1, parts, total: parts };
 }
 
-/** Devis avant envoi (portail) : coût d'un message de `segments` parties vers `to`, et solde. Ne débite rien. */
+/**
+ * Devis avant envoi (portail) : coût d'un message de `segments` parties vers `to`, et solde. Ne débite rien. Autre pays : réponse
+ * `allowed: false, code: SMS_COUNTRY_MISMATCH` (pays de la ligne et de la destination, textes 4 langues) pour griser « Envoyer ».
+ */
 export async function quoteSms({ companyId, to, segments = 1 }, deps = {}) {
   const parts = Number(segments);
   if (!Number.isInteger(parts) || parts < 1 || parts > MAX_SMS_PARTS) throw new SmsError(400, 'invalid_segments', { message: 'Nombre de parties invalide.', maxParts: MAX_SMS_PARTS });
   const line = await requireSmsLine(companyId, deps);
-  const cost = await smsCostFor(line, to, parts, deps);
   const { sms } = await smsBalance(companyId, deps);
-  return { ...cost, balance: sms, enough: sms >= cost.total };
+  try {
+    const cost = await smsCostFor(line, to, parts);
+    return { ...cost, allowed: true, balance: sms, enough: sms >= cost.total };
+  } catch (e) {
+    if (!(e instanceof SmsError) || e.code !== SMS_COUNTRY_MISMATCH) throw e;
+    const { to: dest, lineIso, destinationIso, ...texts } = e.extra;
+    return { to: dest, sameCountry: false, allowed: false, code: SMS_COUNTRY_MISMATCH, lineIso, destinationIso, ...texts, balance: sms };
+  }
 }
 
 /**
@@ -297,7 +329,7 @@ export async function sendSms({ companyId, userId = null, to, body }, deps = {})
   const seg = smsSegments(text);
   if (text.length > MAX_SMS_CHARS || seg.parts > MAX_SMS_PARTS) throw new SmsError(400, SMS_TOO_LONG, { maxParts: MAX_SMS_PARTS });
   const parts = seg.parts;
-  const cost = await smsCostFor(line, to, parts, deps);
+  const cost = await smsCostFor(line, to, parts);
   const dest = { to: cost.to };
   const wallet = await debitSms(companyId, cost.total, deps);
   if (!wallet) {

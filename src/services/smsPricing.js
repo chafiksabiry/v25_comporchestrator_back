@@ -7,6 +7,9 @@
  *   max(1, ceil(prix Twilio sortant du pays de destination en USD / (SMS_REFERENCE_PRICE_USD × MAX_TWILIO_SHARE)))
  * SMS du solde, c'est-à-dire que le coût Twilio ne dépasse jamais 50 % du prix de vente des SMS débités. Même indicatif : toujours 1.
  * Prix prudent : le plus CHER des opérateurs de la destination. Prix illisible ou hors USD : pas de débit au hasard, l'envoi est refusé.
+ *
+ * REMPLACÉ le 29/11/2026 (soir) par « SMS même pays uniquement » (smsService.js, SMS_COUNTRY_MISMATCH) : l'envoi vers un autre pays
+ * n'est plus possible ; ce module ne sert plus qu'au diagnostic de démarrage (twilioSmsReport.js).
  */
 
 /**
