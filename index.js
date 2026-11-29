@@ -122,6 +122,13 @@ mongoose.connect(config.mongodbUri, {
       .then(([{ logGbMobileBundleReport }, { phoneNumberService }]) => logGbMobileBundleReport({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid }))
       .catch((e) => console.error('[twilio-gb-mobile] :', e?.message || e));
   }
+  // Dossier Twilio « United Kingdom: Mobile - Business » (décision du fondateur du 29/11/2026) : création idempotente, évaluation, soumission
+  // seulement si conforme ; avec GB_MOBILE_BUNDLE_SETUP=1 seulement (traitement ponctuel en recette, variable remise à 0 ensuite).
+  if (String(process.env.GB_MOBILE_BUNDLE_SETUP || '').trim() === '1') {
+    Promise.all([import('./src/services/twilioGbMobileBundleSetup.js'), import('./src/services/phoneNumberService.js')])
+      .then(([{ setupGbMobileBundle }, { phoneNumberService }]) => setupGbMobileBundle({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid }))
+      .catch((e) => console.error('[twilio-gb-mobile-setup] :', e?.message || e));
+  }
   // Diagnostic en lecture seule des prix / exigences Telnyx pour l'Italie : avec LOG_TELNYX_IT_PRICING=1 seulement.
   if (String(process.env.LOG_TELNYX_IT_PRICING || '').trim() === '1') {
     Promise.all([import('./src/services/telnyxItalyPricingReport.js'), import('axios')])
