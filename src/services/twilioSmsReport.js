@@ -56,6 +56,25 @@ export async function logTwilioSmsReport({ twilioClient: c, log = console.log } 
     };
     await sample('France local +339', () => c.availablePhoneNumbers('FR').local.list({ smsEnabled: true, voiceEnabled: true, contains: '+339', limit: 20 }));
     await sample('Royaume-Uni mobile +447', () => c.availablePhoneNumbers('GB').mobile.list({ smsEnabled: true, voiceEnabled: true, limit: 20 }));
+    // Dossiers réglementaires (29/11/2026 : achat d'un mobile +447 refusé, 21649 « Bundle required ») : dossiers du compte et
+    // exigences de Twilio pour un mobile britannique (lecture seule).
+    const bundles = await safe('dossiers réglementaires', () => c.numbers.v2.regulatoryCompliance.bundles.list({ limit: 100 }), log);
+    if (bundles) {
+      log(`${SMS_LOG_PREFIX} dossiers réglementaires : ${bundles.length}`);
+      for (const b of bundles) {
+        const reg = b.regulationSid ? await safe(`règle ${maskSid(b.regulationSid)}`, () => c.numbers.v2.regulatoryCompliance.regulations(b.regulationSid).fetch(), log) : null;
+        log(`${SMS_LOG_PREFIX} dossier ${maskSid(b.sid)} « ${String(b.friendlyName || '').slice(0, 50)} » statut=${b.status} pays=${reg?.isoCountry || '?'} type=${reg?.numberType || '?'} client=${reg?.endUserType || '?'}`);
+      }
+    }
+    for (const endUserType of ['business', 'individual']) {
+      const regs = await safe(`règles GB mobile ${endUserType}`, () => c.numbers.v2.regulatoryCompliance.regulations.list({ isoCountry: 'GB', numberType: 'mobile', endUserType, includeConstraints: true, limit: 5 }), log);
+      for (const r of regs || []) {
+        const req = r.requirements || {};
+        const eu = (req.end_user || []).map((x) => `${x.name}[${(x.fields || []).join('/')}]`).join(' ; ');
+        const docs = (req.supporting_document || []).flat().map((x) => `${x.name}(${(x.accepted_documents || []).map((d) => d.name || d.type).join('|')})`).join(' ; ');
+        log(`${SMS_LOG_PREFIX} règle GB mobile ${endUserType} ${maskSid(r.sid)} « ${String(r.friendlyName || '').slice(0, 60)} » client: ${eu || '-'} | pièces: ${docs.slice(0, 600) || '-'}`);
+      }
+    }
     log(`${SMS_LOG_PREFIX} fin`);
   } catch (e) {
     log(`${SMS_LOG_PREFIX} échec : ${String(e?.message || e).slice(0, 200)}`);
