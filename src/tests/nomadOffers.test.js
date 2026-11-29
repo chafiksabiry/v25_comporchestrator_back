@@ -1,6 +1,6 @@
 // Run: JWT_SECRET=t TELNYX_API_KEY=x TWILIO_ACCOUNT_SID=ACtest TWILIO_AUTH_TOKEN=x node --test src/tests/nomadOffers.test.js
 // Offres NOMAD (décisions du fondateur du 26/11/2026) : NOMAD 120 minutes incluses, recharges 30 min = 5 (€, $, £, devise de
-// l'abonnement), Stripe seulement pour les minutes, pays NOMAD (actifs US, CA, GB, FR ; DE, NL, BE « bientôt »), NOMAD Traveler (US, CA, UK +447, FR ;
+// l'abonnement), Stripe seulement pour les minutes, pays NOMAD (actifs US, CA, GB, FR ; DE, NL, BE « bientôt »), NOMAD Traveler (US, CA, UK fixes de Londres +44 20 — +447 seulement avec le dossier « mobile » —, FR ;
 // 9,99 une fois ; 21 jours puis résiliation automatique ; titre de voyage + visa sauf GCC / US / CA / UK / Europe). Base, Stripe, Twilio SIMULÉS.
 import { test, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -106,19 +106,107 @@ test('NOMAD : pays actifs US, CA, GB, FR (27/11) ; DE, NL, BE « bientôt » ; I
 });
 
 // --- NOMAD Traveler : numéros, visa, dates ----------------------------------------------------------------------------------
-test('Traveler : numéros des États-Unis, du Canada (locaux), du Royaume-Uni (mobiles +447, jamais +4470) et de France (géographiques)', () => {
+// Interrupteur unique des mobiles +447 (29/11/2026) : le dossier Twilio « mobile » (TWILIO_GB_MOBILE_BUNDLE_SID).
+const withGbMobile = async (sid, fn) => {
+  const prev = process.env.TWILIO_GB_MOBILE_BUNDLE_SID;
+  if (sid) process.env.TWILIO_GB_MOBILE_BUNDLE_SID = sid; else delete process.env.TWILIO_GB_MOBILE_BUNDLE_SID;
+  try { return await fn(); } finally { if (prev === undefined) delete process.env.TWILIO_GB_MOBILE_BUNDLE_SID; else process.env.TWILIO_GB_MOBILE_BUNDLE_SID = prev; }
+};
+
+test('Traveler : numéros des États-Unis, du Canada (locaux), du Royaume-Uni (fixes de Londres +44 20) et de France (géographiques)', () => withGbMobile('', () => {
+  assert.equal(O.gbMobileTravelerEnabled(), false);
   assert.equal(O.travelerNumberCountry('+14155552671'), 'US');
   assert.equal(O.travelerNumberCountry('+14165550123'), 'CA');
-  assert.equal(O.travelerNumberCountry('+447700900123'), 'GB');
+  assert.equal(O.travelerNumberCountry('+442079460958'), 'GB', 'fixe de Londres');
+  assert.equal(O.travelerNumberCountry('+44 20 7946 0958'), 'GB');
+  assert.equal(O.travelerNumberCountry('+447700900123'), null, 'mobile +447 : dossier « mobile » absent');
   assert.equal(O.travelerNumberCountry('+33142000001'), 'FR');
   assert.equal(O.travelerNumberCountry('+33512345678'), 'FR');
   assert.equal(O.travelerNumberCountry('+33912345678'), 'FR'); // +339 avec SMS (28/11/2026)
-  for (const bad of ['+447012345678', '+442079460958', '+18765551234', '+19005551234', '+33612345678', '+33812345678', '+4915112345678', '+390612345678', 'abc', '']) {
+  // Hors Londres (+44 121 Birmingham, +44 161 Manchester), numéro londonien trop court/long, +4470 personnel, +44 87 surtaxé.
+  for (const bad of ['+447012345678', '+441214960000', '+441614960000', '+4420794609', '+44207946095812', '+448712345678', '+18765551234', '+19005551234', '+33612345678', '+33812345678', '+4915112345678', '+390612345678', 'abc', '']) {
     assert.equal(O.travelerNumberCountry(bad), null, bad);
   }
   assert.deepEqual([...O.TRAVELER_NUMBER_COUNTRIES], ['US', 'CA', 'GB', 'FR']);
   assert.equal(O.TRAVELER_PRICE_CENTS, 999); assert.equal(O.TRAVELER_DAYS, 21); assert.equal(O.TRAVELER_INCLUDED_MINUTES, 30);
+  assert.deepEqual(O.travelerPriceFor('GB'), { cents: 999, currency: 'GBP' }, 'Traveler UK : 9,99 £ inchangé');
+  assert.deepEqual(O.travelerPriceFor(O.travelerNumberCountry('+442079460958')), { cents: 999, currency: 'GBP' });
+}));
+
+test('Traveler : dossier « mobile » configuré -> les mobiles +447 redeviennent proposables (jamais +4470), Londres reste proposé', () => withGbMobile('BUgbmobile0000000000000000000000002', () => {
+  assert.equal(O.gbMobileTravelerEnabled(), true);
+  assert.equal(O.travelerNumberCountry('+447700900123'), 'GB');
+  assert.equal(O.travelerNumberCountry('+442079460958'), 'GB');
+  assert.equal(O.travelerNumberCountry('+447012345678'), null);
+  assert.equal(O.gbMobileTravelerEnabled({ TWILIO_GB_MOBILE_BUNDLE_SID: '   ' }), false, 'valeur blanche = absent');
+}));
+
+// Faux Twilio : catalogues « local » / « mobile » par pays, paramètres de recherche enregistrés.
+const fakeTwilio = (catalog, calls = []) => ({
+  findClaimableInventoryNumber: async () => ({ owned: false }),
+  twilioClient: {
+    availablePhoneNumbers: (cc) => new Proxy({}, { get: (_, type) => ({ list: async (opts) => { calls.push({ cc, type, opts }); return catalog[cc]?.[type] || []; } }) }),
+  },
 });
+const ukCatalog = {
+  GB: {
+    local: [
+      { phoneNumber: '+442079460958', locality: 'London', capabilities: { voice: true, SMS: false } },
+      { phoneNumber: '+442038080000', locality: 'London', capabilities: { voice: true, SMS: true } }, // catalogue erroné : jamais de SMS
+      { phoneNumber: '+441214960000', locality: 'Birmingham', capabilities: { voice: true, SMS: false } }, // hors Londres : écarté
+    ],
+    mobile: [{ phoneNumber: '+447700900101', capabilities: { voice: true, SMS: true } }, { phoneNumber: '+447012345678', capabilities: { voice: true, SMS: true } }],
+  },
+};
+
+test('Traveler UK, recherche : fixes de Londres (catalogue « local », contains +4420), sms:false, aucun mobile sans dossier « mobile »', () => withGbMobile('', async () => {
+  const calls = [];
+  const rows = await T.searchTravelerNumbers('UK', { service: fakeTwilio(ukCatalog, calls) });
+  assert.deepEqual(calls.map((c) => [c.cc, c.type, c.opts.contains, c.opts.voiceEnabled]), [['GB', 'local', '+4420', true]], 'catalogue des mobiles jamais lu');
+  assert.deepEqual(rows, [
+    { phoneNumber: '+442079460958', country: 'GB', locality: 'London', region: null, type: 'local', sms: false },
+    { phoneNumber: '+442038080000', country: 'GB', locality: 'London', region: null, type: 'local', sms: false },
+  ]);
+}));
+
+test('Traveler UK, recherche avec dossier « mobile » : Londres puis mobiles +447 (avec SMS), jamais +4470', () => withGbMobile('BUgbmobile0000000000000000000000002', async () => {
+  const calls = [];
+  const rows = await T.searchTravelerNumbers('GB', { service: fakeTwilio(ukCatalog, calls) });
+  assert.deepEqual(calls.map((c) => c.type), ['local', 'mobile']);
+  assert.deepEqual(rows.map((r) => [r.phoneNumber, r.type, r.sms]), [['+442079460958', 'local', false], ['+442038080000', 'local', false], ['+447700900101', 'mobile', true]]);
+}));
+
+test('Traveler UK, revérification avant paiement : fixe de Londres cherché dans le catalogue « local » ; +447 refusé sans dossier « mobile »', () => withGbMobile('', async () => {
+  const calls = [];
+  assert.deepEqual(await T.travelerNumberAvailable('+442079460958', { service: fakeTwilio(ukCatalog, calls) }), { available: true });
+  assert.deepEqual(calls.map((c) => [c.cc, c.type]), [['GB', 'local']]);
+  assert.deepEqual(await T.travelerNumberAvailable('+442071111111', { service: fakeTwilio(ukCatalog) }), { available: false }, 'plus en vente');
+  calls.length = 0;
+  assert.deepEqual(await T.travelerNumberAvailable('+447700900101', { service: fakeTwilio(ukCatalog, calls) }), { available: false });
+  assert.equal(calls.length, 0, 'mobile refusé avant toute lecture Twilio');
+  await withGbMobile('BUgbmobile0000000000000000000000002', async () => {
+    const c2 = [];
+    assert.deepEqual(await T.travelerNumberAvailable('+447700900101', { service: fakeTwilio(ukCatalog, c2) }), { available: true });
+    assert.deepEqual(c2.map((c) => c.type), ['mobile']);
+  });
+}));
+
+test('Traveler UK, achat après paiement : fixe de Londres acheté une fois ; mobile +447 refusé sans dossier « mobile »', () => withGbMobile('', async () => {
+  const bought = [];
+  const updates = [];
+  const origFind = CompanyPayment.findOneAndUpdate; const origUpd = CompanyPayment.updateOne;
+  CompanyPayment.findOneAndUpdate = async () => ({ _id: 'p1' });
+  CompanyPayment.updateOne = async (_q, u) => { updates.push(u.$set['meta.numberPurchase']); return {}; };
+  try {
+    const purchase = async (a) => { bought.push(a); return { status: 201, body: { _id: 'n1' } }; };
+    const r = await T.purchaseTravelerNumber({ _id: 'p1', companyId: 'c1', currency: 'GBP', meta: { chosenNumber: { phoneNumber: '+442079460958', country: 'GB' } } }, { purchase });
+    assert.equal(r.status, 'purchased');
+    assert.deepEqual(bought, [{ phoneNumber: '+442079460958', companyId: 'c1', currency: 'GBP' }]);
+    const refused = await T.purchaseTravelerNumber({ _id: 'p2', companyId: 'c1', currency: 'GBP', meta: { chosenNumber: { phoneNumber: '+447700900123', country: 'GB' } } }, { purchase });
+    assert.deepEqual(refused, { status: 'failed', code: 'TRAVELER_NUMBER_NOT_ALLOWED' });
+    assert.equal(bought.length, 1);
+  } finally { CompanyPayment.findOneAndUpdate = origFind; CompanyPayment.updateOne = origUpd; }
+}));
 
 test('Traveler, éligibilité : visa exigé sauf ressortissants GCC, États-Unis, Canada, Royaume-Uni, UE/EEE et Suisse', () => {
   for (const c of ['AE', 'SA', 'QA', 'KW', 'BH', 'OM', 'US', 'CA', 'GB', 'UK', 'FR', 'DE', 'IT', 'ES', 'PL', 'IE', 'NO', 'IS', 'LI', 'CH']) assert.equal(O.travelerVisaRequired(c), false, c);
@@ -183,7 +271,9 @@ test('Traveler, garde du paiement : numéro hors pays, abonnement en cours, iden
   const doc = { status: 'approved', departAt: new Date('2026-12-01'), returnAt: new Date('2026-12-20') };
   const deps = (over = {}) => ({ now, verifiedIdentity: async () => ({ verified: true, nationality: 'FR' }), documentOf: async () => doc, liveSubscriptions: async () => [], ...over });
   const gate = (n, d) => T.travelerPaymentGate('c1', { chosenNumber: { phoneNumber: n } }, d);
-  assert.deepEqual(await gate('+447700900123', deps()), { ok: true, chosen: { phoneNumber: '+447700900123', country: 'GB' } });
+  assert.deepEqual(await gate('+442079460958', deps()), { ok: true, chosen: { phoneNumber: '+442079460958', country: 'GB' } });
+  await withGbMobile('', async () => assert.equal((await gate('+447700900123', deps())).body.code, 'TRAVELER_NUMBER_NOT_ALLOWED', 'mobile +447 sans dossier « mobile »'));
+  await withGbMobile('BUgbmobile0000000000000000000000002', async () => assert.deepEqual(await gate('+447700900123', deps()), { ok: true, chosen: { phoneNumber: '+447700900123', country: 'GB' } }));
   assert.equal((await gate('+33142000001', deps())).chosen.country, 'FR');
   assert.equal((await gate('+447012345678', deps())).body.code, 'TRAVELER_NUMBER_NOT_ALLOWED');
   assert.equal((await gate('+390612345678', deps())).body.code, 'TRAVELER_NUMBER_NOT_ALLOWED');
@@ -198,7 +288,7 @@ test('Traveler, garde du paiement : numéro hors pays, abonnement en cours, iden
   assert.equal((await gate('+14155552671', deps({ documentOf: async () => ({ ...doc, status: 'pending_review' }) }))).body.code, 'TRAVEL_DOCUMENTS_PENDING');
   assert.equal((await gate('+14155552671', deps({ verifiedIdentity: async () => ({ verified: true, nationality: 'IN' }) }))).body.code, 'VISA_REQUIRED');
   assert.equal((await gate('+14155552671', deps({ verifiedIdentity: async () => ({ verified: true, nationality: 'IN' }), documentOf: async () => ({ ...doc, visaFacts: { country: 'US' }, numberCountry: 'US' }) }))).ok, true);
-  assert.equal((await gate('+447700900123', deps({ verifiedIdentity: async () => ({ verified: true, nationality: 'IN' }), documentOf: async () => ({ ...doc, visaFacts: { country: 'US' }, numberCountry: 'US' }) }))).body.code, 'VISA_WRONG_COUNTRY', 'numéro britannique avec un visa américain');
+  assert.equal((await gate('+442079460958', deps({ verifiedIdentity: async () => ({ verified: true, nationality: 'IN' }), documentOf: async () => ({ ...doc, visaFacts: { country: 'US' }, numberCountry: 'US' }) }))).body.code, 'VISA_WRONG_COUNTRY', 'numéro britannique avec un visa américain');
 });
 
 // --- NOMAD Traveler : 21 jours puis résiliation automatique -----------------------------------------------------------------

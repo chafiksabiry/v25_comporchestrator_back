@@ -81,6 +81,12 @@ test('revérification : zone +1 (numéro canadien) cherchée en US puis CA ; lec
   assert.deepEqual(await N.numberStillAvailable({ phoneNumber: '+33142000001', country: 'FR' }, { service: fakeService({ searchDown: true }) }), { available: false, unknown: true });
 });
 
+test('revérification (Traveler UK, 29/11) : fixe de Londres +44 20 cherché dans le catalogue « local » GB (fake n’a pas de catalogue mobile)', async () => {
+  const svc = fakeService({ forSale: { GB: ['+442079460958'] } });
+  assert.deepEqual(await N.numberStillAvailable({ phoneNumber: '+442079460958', country: 'GB' }, { service: svc }), { available: true, inventory: false });
+  assert.deepEqual(svc.searched, [['GB', '079460958']]);
+});
+
 test('POST /phone-numbers/still-available : pays contrôlé, 200 { available }, 503 si illisible', async () => {
   const ok = { ok: true, country: 'FR' };
   let r = await N.stillAvailableFor({}, { phoneNumber: '+33142000001', country: 'FR', companyId: 'c1' }, { checkCountry: async () => ok, findHeldNumber: async () => null, stillAvailable: async () => ({ available: true, inventory: true }) });
