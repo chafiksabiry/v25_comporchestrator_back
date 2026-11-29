@@ -109,7 +109,13 @@ mongoose.connect(config.mongodbUri, {
       .then(([{ logGbMobileBundleReport }, { phoneNumberService }]) => logGbMobileBundleReport({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid }))
       .catch((e) => console.error('[twilio-gb-mobile] :', e?.message || e));
   }}).catch((error) => {
-  console.error('❌ MongoDB connection error:', error);
+  // Dossier Twilio « United Kingdom: Mobile - Business » (décision du fondateur du 29/11/2026) : création idempotente, évaluation, soumission
+  // seulement si conforme ; avec GB_MOBILE_BUNDLE_SETUP=1 seulement (traitement ponctuel en recette, variable remise à 0 ensuite).
+  if (String(process.env.GB_MOBILE_BUNDLE_SETUP || '').trim() === '1') {
+    Promise.all([import('./src/services/twilioGbMobileBundleSetup.js'), import('./src/services/phoneNumberService.js')])
+      .then(([{ setupGbMobileBundle }, { phoneNumberService }]) => setupGbMobileBundle({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid }))
+      .catch((e) => console.error('[twilio-gb-mobile-setup] :', e?.message || e));
+  }  console.error('❌ MongoDB connection error:', error);
   process.exit(1); // Exit if we can't connect to database
 });
 
