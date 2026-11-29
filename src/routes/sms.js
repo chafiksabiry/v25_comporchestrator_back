@@ -8,7 +8,8 @@ import { smsController as c } from '../controllers/smsController.js';
  *  GET  /conversations?companyId=                       conversations (nom du contact HARX, dernier message, non-lus)
  *  GET  /conversations/:counterpart/messages?companyId= messages d'une conversation
  *  POST /conversations/:counterpart/read { companyId }  marque la conversation lue
- *  POST /send { companyId, to, body }                   envoi (décompte atomique, même indicatif pays, courts / surtaxés bloqués)
+ *  GET  /quote?companyId=&to=&segments=                 coût en SMS du solde (autre pays : selon les prix Twilio), sans débit
+ *  POST /send { companyId, to, body }                   envoi (décompte atomique, tout pays dans la limite du crédit, courts / surtaxés bloqués)
  *  POST /webhooks/twilio/inbound | /webhooks/twilio/status : webhooks Twilio signés
  */
 const router = express.Router();
@@ -20,6 +21,7 @@ router.get('/status', authenticate, c.status);
 router.get('/conversations', authenticate, c.conversations);
 router.get('/conversations/:counterpart/messages', authenticate, c.messages);
 router.post('/conversations/:counterpart/read', authenticate, c.read);
+router.get('/quote', authenticate, c.quote);
 router.post('/send', authenticate, c.send);
 
 export const smsRoutes = router;
