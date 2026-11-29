@@ -1,7 +1,7 @@
 import { guardCompanyAccess } from '../middleware/companyGuard.js';
 import { twilioRequestValid } from '../services/twilioSignature.js';
 import {
-  SmsError, applyStatusCallback, listConversations, listMessages, markConversationRead, recordInbound, sendSms, smsStatus,
+  SmsError, applyStatusCallback, listConversations, listMessages, markConversationRead, quoteSms, recordInbound, sendSms, smsStatus,
 } from '../services/smsService.js';
 
 /**
@@ -14,7 +14,7 @@ const EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>
 export function createSmsController(deps = {}) {
   const guard = deps.guard || guardCompanyAccess;
   const signed = deps.signatureValid || ((req) => twilioRequestValid(req, { requestHost: true }));
-  const svc = deps.service || { smsStatus, listConversations, listMessages, markConversationRead, sendSms, recordInbound, applyStatusCallback };
+  const svc = deps.service || { smsStatus, listConversations, listMessages, markConversationRead, sendSms, quoteSms, recordInbound, applyStatusCallback };
 
   const fail = (res, e) => {
     if (e instanceof SmsError) return res.status(e.status).json({ success: false, code: e.code, message: e.message, ...e.extra });
@@ -43,6 +43,11 @@ export function createSmsController(deps = {}) {
       const companyId = companyOf(req);
       if (!(await guard(req, res, companyId))) return undefined;
       try { return res.json({ success: true, data: await svc.markConversationRead(companyId, req.params.counterpart) }); } catch (e) { return fail(res, e); }
+    },
+    quote: async (req, res) => {
+      const companyId = companyOf(req);
+      if (!(await guard(req, res, companyId))) return undefined;
+      try { return res.json({ success: true, data: await svc.quoteSms({ companyId, to: req.query?.to, segments: req.query?.segments ?? 1 }) }); } catch (e) { return fail(res, e); }
     },
     send: async (req, res) => {
       const companyId = companyOf(req);

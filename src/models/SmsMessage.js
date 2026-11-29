@@ -25,6 +25,10 @@ const smsMessageSchema = new mongoose.Schema({
   sentBy: { type: String, default: null },
   /** SMS décomptés pour cet envoi (0 pour un reçu). */
   charged: { type: Number, default: 0 },
+  /** SMS du solde par partie (1 même pays ; autre pays : ceil(prix destination / prix pays de la ligne), décision du 29/11/2026). */
+  ratePerPart: { type: Number, default: 1, min: 1 },
+  /** Pays (ISO) du destinataire d'un envoi. */
+  destinationIso: { type: String, default: null },
   refundedAt: { type: Date, default: null },
 }, { timestamps: true });
 
