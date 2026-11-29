@@ -81,6 +81,12 @@ test('Traveler : +447 proposables dès qu’un dossier GB mobile approuvé est t
   const rows = await T.searchTravelerNumbers('GB', { service: svc });
   assert.deepEqual(calls, ['local', 'mobile']);
   assert.deepEqual(rows.map((r) => [r.phoneNumber, r.type, r.sms]), [['+442079460958', 'local', false], ['+447700900101', 'mobile', true]]);
+  // Page par défaut (30) : fixes et mobiles alternés, jamais seulement des fixes.
+  const many = { ...svc, twilioClient: { ...svc.twilioClient, availablePhoneNumbers: () => new Proxy({}, { get: (_, type) => ({ list: async () => Array.from({ length: 30 }, (_, i) => ({ phoneNumber: type === 'local' ? `+4420794601${String(i).padStart(2, '0')}` : `+4477009001${String(i).padStart(2, '0')}`, capabilities: { SMS: type !== 'local' } })) }) }) } };
+  const page = await T.searchTravelerNumbers('GB', { service: many });
+  assert.equal(page.length, 30);
+  assert.equal(page.filter((r) => r.type === 'mobile').length, 15);
+  assert.deepEqual(page.slice(0, 2).map((r) => r.type), ['local', 'mobile']);
   assert.equal(O.gbMobileTravelerEnabled(), true);
   assert.equal(O.travelerNumberCountry('+447700900101'), 'GB');
   assert.equal(O.travelerNumberCountry('+442079460958'), 'GB');
