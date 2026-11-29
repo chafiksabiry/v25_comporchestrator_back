@@ -118,8 +118,8 @@ mongoose.connect(config.mongodbUri, {
   // Dossier Twilio « United Kingdom: Mobile - Business » (29/11/2026) : diagnostic en lecture seule des éléments du dossier GB « local »
   // approuvé et comparaison avec la règle GB mobile : avec LOG_TWILIO_GB_MOBILE_BUNDLE=1 seulement.
   if (String(process.env.LOG_TWILIO_GB_MOBILE_BUNDLE || '').trim() === '1') {
-    Promise.all([import('./src/services/twilioGbMobileBundleReport.js'), import('./src/services/phoneNumberService.js')])
-      .then(([{ logGbMobileBundleReport }, { phoneNumberService }]) => logGbMobileBundleReport({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid }))
+    Promise.all([import('./src/services/twilioGbMobileBundleReport.js'), import('./src/services/phoneNumberService.js'), import('./src/services/nomadTraveler.js')])
+      .then(([{ logGbMobileBundleReport }, { phoneNumberService }, { searchTravelerNumbers }]) => logGbMobileBundleReport({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid, searchTraveler: (cc) => searchTravelerNumbers(cc, { limit: 50 }) }))
       .catch((e) => console.error('[twilio-gb-mobile] :', e?.message || e));
   }
   // Dossier Twilio « United Kingdom: Mobile - Business » (décision du fondateur du 29/11/2026) : création idempotente, évaluation, soumission

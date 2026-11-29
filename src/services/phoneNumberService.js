@@ -7,6 +7,7 @@ import { sameNumberZone } from '../utils/numberZone.js';
 import { PhoneNumber } from '../models/PhoneNumber.js';
 import { cancelLineSubscription } from './phoneLineSubscription.js';
 import { config } from '../config/env.js';
+import { resolveGbMobileBundle } from './gbMobileBundle.js';
 import { foreignHarxHost, inboundWebhookUrls } from './inboundWebhook.js';
 import { smsCapable, smsWebhookUrls } from './smsLine.js';
 import { isPremiumRate } from './outboundDestinations.js';
@@ -812,16 +813,20 @@ class PhoneNumberService {
       const gbMobile = phoneNumber.startsWith('+447');
       // France +339 (SMS, 28/11/2026) : dossier « France: National - Business » et son adresse d'abord ; en cas de refus (21649), le dossier Local.
       const frNational = isFrenchSmsNumber(phoneNumber) && Boolean(config.twilioFrenchNationalBundleSid);
+      // Dossier GB mobile : variable prioritaire, sinon dossier `twilio-approved` GB / mobile / business trouvé chez Twilio (29/11/2026).
+      const gbMobileAuto = gbMobile && !bundleSid && !config.twilioGbMobileBundleSid
+        ? await resolveGbMobileBundle({ twilioClient: this.twilioClient }).catch(() => null)
+        : null;
       const currentBundleSid = bundleSid
         || (frNational ? config.twilioFrenchNationalBundleSid : null)
         || (phoneNumber.startsWith('+33') ? config.twilioFrenchBundleSid : null)
         || (gbLocal ? config.twilioGbBundleSid || null : null)
-        || (gbMobile ? config.twilioGbMobileBundleSid || null : null);
+        || (gbMobile ? config.twilioGbMobileBundleSid || gbMobileAuto?.bundleSid || null : null);
       const currentAddressSid = addressSid
         || (frNational ? config.twilioFrenchNationalAddressSid || null : null)
         || (phoneNumber.startsWith('+33') ? config.twilioFrenchAddressSid : null)
         || (gbLocal ? config.twilioGbAddressSid || null : null)
-        || (gbMobile ? config.twilioGbMobileAddressSid || null : null);
+        || (gbMobile ? (config.twilioGbMobileBundleSid ? config.twilioGbMobileAddressSid : gbMobileAuto?.addressSid) || null : null);
 
       // Fail early (before Twilio IncomingPhoneNumbers.create) when the
       // configured FR bundle is not a "local" regulation — same 21649 Twilio
