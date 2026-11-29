@@ -394,14 +394,19 @@ test('essai /otp/send : mobile marocain accepté pour une résidence MAROC véri
   assert.equal(sms[0].to, '+212612345678');
 });
 
-test('essai /otp/send : mobile marocain refusé sans résidence vérifiée (vérification désactivée) ou pour un pays tiers', async () => {
+test('essai /otp/send (décision du 29/11) : mobile d’un autre pays accepté, même sans résidence vérifiée ; saisie nationale lue dans le pays de l’essai', async () => {
   lookupCountry = 'MA';
   let r = await call(trialCtl(async () => ({ enabled: false })).otpSend, mkReq({ body: { phone: '+212612345678', country: 'FR', deviceId: 'device-abcdef-123', turnstileToken: 'tok' } }));
-  assert.deepEqual([r.code, r.body.code], [422, 'phone_country']);
+  assert.equal(r.code, 200, JSON.stringify(r.body));
+  store = createMemoryTrialStore({ email: { u1: 'yasmine@example.com' } });
   lookupCountry = 'ES';
-  r = await call(trialCtl(MA_VERIFIED).otpSend, mkReq({ body: { phone: '+34612345678', country: 'FR', deviceId: 'device-abcdef-123', turnstileToken: 'tok' } }));
-  assert.deepEqual([r.code, r.body.code], [422, 'phone_country']);
-  assert.equal(sms.length, 0);
+  r = await call(trialCtl(MA_VERIFIED).otpSend, mkReq({ body: { phone: '+34612345678', country: 'FR', deviceId: 'device-abcdef-124', turnstileToken: 'tok' } }));
+  assert.equal(r.code, 200, JSON.stringify(r.body));
+  // Le Lookup doit confirmer le même pays que le numéro saisi : un écart reste refusé.
+  store = createMemoryTrialStore({ email: { u1: 'yasmine@example.com' } });
+  lookupCountry = 'FR';
+  r = await call(trialCtl(async () => ({ enabled: false })).otpSend, mkReq({ body: { phone: '+34612345679', country: 'GB', deviceId: 'device-abcdef-125', turnstileToken: 'tok' } }));
+  assert.deepEqual([r.code, r.body.code], [422, 'not_mobile']);
 });
 
 test('essai : la destination de l’appel reste limitée au pays du numéro (un proche au Maroc est refusé)', async () => {
