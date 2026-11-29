@@ -179,7 +179,15 @@ export async function searchTravelerNumbers(countryRaw, { limit = 30, service, l
     rows = await svc.twilioClient.availablePhoneNumbers('GB').local.list({ voiceEnabled: true, contains: '+4420', pageSize: 50, limit: 50 });
     if (gbMobileTravelerEnabled()) {
       try {
-        rows = [...(rows || []), ...((await svc.twilioClient.availablePhoneNumbers('GB').mobile.list({ voiceEnabled: true, pageSize: 50, limit: 50 })) || [])];
+        const mobiles = ((await svc.twilioClient.availablePhoneNumbers('GB').mobile.list({ voiceEnabled: true, pageSize: 50, limit: 50 })) || [])
+          .filter((n) => travelerNumberCountry(n.phoneNumber) === 'GB');
+        // Fixes de Londres et mobiles ALTERNÉS : la page (30 par défaut) montre les deux, jamais seulement les 30 premiers fixes.
+        const fixed = (rows || []).filter((n) => travelerNumberCountry(n.phoneNumber) === 'GB');
+        rows = [];
+        for (let i = 0; i < Math.max(fixed.length, mobiles.length); i += 1) {
+          if (fixed[i]) rows.push(fixed[i]);
+          if (mobiles[i]) rows.push(mobiles[i]);
+        }
       } catch (e) { console.warn(`${TAG} mobiles +447 indisponibles :`, e?.message || e); }
     }
   } else if (cc === 'FR') {
