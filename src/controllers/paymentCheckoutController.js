@@ -103,7 +103,8 @@ export const paymentCheckoutController = {
     try {
       const pricing = await getPlatformPricing();
       // `?companyId=` : devise de l'abonnement du client (mêmes montants dans les trois devises, décision du 26/11) ; sinon EUR.
-      const currency = req.query?.companyId ? await offerPurchaseCurrency(req, req.query.companyId) : FALLBACK_PURCHASE_CURRENCY;
+      // `&phoneNumberId=` : ligne pour laquelle l'achat est fait (devise du pays de SON numéro, vérifiée sur la société, 29/11/2026).
+      const currency = req.query?.companyId ? await offerPurchaseCurrency(req, req.query.companyId, { phoneNumberId: req.query.phoneNumberId }) : FALLBACK_PURCHASE_CURRENCY;
       res.json({
         success: true,
         paypal: {
@@ -146,7 +147,9 @@ export const paymentCheckoutController = {
 
   async initCheckout(req, res) {
     try {
-      const { companyId, purpose, provider, amountEuros, minutes, tokens, sms, returnUrl, apiBaseUrl } = req.body;
+      const { companyId, purpose, provider, amountEuros, minutes, tokens, sms, returnUrl, apiBaseUrl, phoneNumberId } = req.body;
+      // Ligne de l'achat (29/11/2026) : celle envoyée par le portail ; pack de SMS sans ligne précisée : la ligne SMS de la société.
+      let purchaseLineId = phoneNumberId ? String(phoneNumberId) : undefined;
 
       if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
         return res.status(400).json({ error: 'Valid companyId is required' });
@@ -170,10 +173,11 @@ export const paymentCheckoutController = {
         if (provider !== 'stripe') return res.status(400).json({ error: 'stripe_only', code: 'STRIPE_ONLY_FOR_SMS', message: 'Les SMS s’achètent par carte (Stripe) uniquement.' });
         const { smsLineOf, lineHasSms } = await import('../services/smsService.js');
         const line = await smsLineOf(companyId);
+        if (!purchaseLineId && line?._id) purchaseLineId = String(line._id);
         if (!line || !(await lineHasSms(line))) return res.status(409).json({ error: 'sms_not_available', code: 'SMS_NOT_AVAILABLE', message: 'Les SMS ne sont pas disponibles sur ce numéro. Vos appels, le journal et le répondeur fonctionnent comme d’habitude.' });
       }
 
-      const currency = purpose === 'wallet_deposit' ? WALLET_CURRENCY : await offerPurchaseCurrency(req, companyId);
+      const currency = purpose === 'wallet_deposit' ? WALLET_CURRENCY : await offerPurchaseCurrency(req, companyId, { phoneNumberId: purchaseLineId });
       const amountCents = await computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency });
       if (amountCents == null || amountCents <= 0) {
         // Minutes : par tranche de 30 min seulement (30, 60, 90…).

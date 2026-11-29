@@ -6,6 +6,7 @@ import WalletCompany from '../models/WalletCompany.js';
 import WalletCompanyEntry from '../models/WalletCompanyEntry.js';
 import { notifyCompany } from './companyNotificationService.js';
 import { creditBundle } from './bundlePurchase.js';
+import { stripeSessionMismatch } from './paymentVerification.js';
 
 export async function fulfillWalletDeposit(payment) {
   const euros = Number((payment.amount / 100).toFixed(2));
@@ -231,6 +232,13 @@ async function fulfillStripeCompanyPaymentSession(session) {
   }
   if (payment.fulfilledAt) {
     return { skipped: true, reason: 'already fulfilled', paymentId: String(payment._id) };
+  }
+  // Mêmes contrôles que POST /payments/checkout/confirm (29/11/2026) : session de CE paiement, payment_status « paid »
+  // (« complete » ne suffit pas), même montant et même devise. Sinon rien n'est crédité et le paiement reste tel quel.
+  const mismatch = stripeSessionMismatch(session, payment);
+  if (mismatch) {
+    console.warn(`[payments] webhook Stripe refusé pour le paiement ${payment._id} (session ${session.id}) : ${mismatch}`);
+    return { skipped: true, reason: mismatch, paymentId: String(payment._id) };
   }
 
   if (payment.status !== 'succeeded') {
