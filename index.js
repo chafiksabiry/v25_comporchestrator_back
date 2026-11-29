@@ -102,7 +102,13 @@ mongoose.connect(config.mongodbUri, {
       .then(([{ logTwilioSmsReport }, { phoneNumberService }]) => logTwilioSmsReport({ twilioClient: phoneNumberService.twilioClient }))
       .catch((e) => console.error('[twilio-sms] :', e?.message || e));
   }
-}).catch((error) => {
+  // Dossier Twilio « United Kingdom: Mobile - Business » (29/11/2026) : diagnostic en lecture seule des éléments du dossier GB « local »
+  // approuvé et comparaison avec la règle GB mobile : avec LOG_TWILIO_GB_MOBILE_BUNDLE=1 seulement.
+  if (String(process.env.LOG_TWILIO_GB_MOBILE_BUNDLE || '').trim() === '1') {
+    Promise.all([import('./src/services/twilioGbMobileBundleReport.js'), import('./src/services/phoneNumberService.js')])
+      .then(([{ logGbMobileBundleReport }, { phoneNumberService }]) => logGbMobileBundleReport({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid }))
+      .catch((e) => console.error('[twilio-gb-mobile] :', e?.message || e));
+  }}).catch((error) => {
   console.error('❌ MongoDB connection error:', error);
   process.exit(1); // Exit if we can't connect to database
 });
