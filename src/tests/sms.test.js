@@ -147,82 +147,94 @@ test('envoi : numéro court, surtaxé refusés (règle des appels sortants) ; li
   await assert.rejects(S.sendSms({ companyId: C1, to: '+33612345678', body: 'x' }, depsOf(noSms)), (e) => e.status === 409 && e.code === 'SMS_NOT_AVAILABLE');
 });
 
-// ---------- autre pays dans la limite du crédit (décision du fondateur du 29/11/2026) ----------
+// ---------- SMS même pays uniquement (décision du fondateur du 29/11/2026, remplace l'option B « autre pays dans la limite du crédit ») ----------
 const US_LINE = () => smsLine({ phoneNumber: '+16283385151' });
-const PRICES = { US: { min: 0.0083, max: 0.0083, unit: 'USD' }, FR: { min: 0.0798, max: 0.0798, unit: 'USD' }, GB: { min: 0.056, max: 0.056, unit: 'USD' }, TN: { min: 0.5379, max: 0.5379, unit: 'USD' }, DE: { min: 0.112, max: 0.112, unit: 'USD' } };
-const pricesStub = (table = PRICES, asked = []) => ({ pricesOf: async (iso) => { asked.push(iso); return table[iso] || null; } });
+const noPrices = (asked = []) => ({ pricesOf: async (iso) => { asked.push(iso); return { min: 0.01, max: 0.01, unit: 'USD' }; } });
 
-test('autre pays : ligne US -> Tunisie, ceil(0.5379 / 0.08335) = 7 SMS par partie, 2 parties = 14 ; France = 1', async () => {
+test('même pays : ligne US -> Tunisie, France, Allemagne refusés 422 SMS_COUNTRY_MISMATCH, avant Twilio, sans débit ni message', async () => {
   const db = fakeDb({ lines: [US_LINE()], balance: 30 });
   const sent = [];
-  const out = await S.sendSms({ companyId: C1, to: '+21620123456', body: 'a'.repeat(200) }, depsOf(db, { twilioClient: twilioOk(sent), priceCache: pricesStub() }));
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].from, '+16283385151');
-  assert.equal(sent[0].to, '+21620123456');
-  assert.equal(out.balance, 16);
-  assert.equal(db.messages[0].charged, 14);
-  assert.equal(db.messages[0].ratePerPart, 7);
-  assert.equal(db.messages[0].destinationIso, 'TN');
-  assert.deepEqual([out.message.parts, out.message.charged, out.message.ratePerPart], [2, 14, 7]);
-  await S.sendSms({ companyId: C1, to: '+33623984708', body: 'x' }, depsOf(db, { priceCache: pricesStub() }));
-  assert.equal(db.wallets[0].sms, 15, 'US -> France (0,0798 <= 0,08335) : 1 SMS');
-  await S.sendSms({ companyId: C1, to: '+4915112345678', body: 'x' }, depsOf(db, { priceCache: pricesStub() }));
-  assert.equal(db.wallets[0].sms, 13, 'US -> Allemagne (0,112) : 2 SMS');
-});
-
-test('autre pays : solde insuffisant pour le coût total -> 402, rien envoyé ni débité, besoin indiqué', async () => {
-  const db = fakeDb({ lines: [US_LINE()], balance: 13 });
-  const sent = [];
-  await assert.rejects(S.sendSms({ companyId: C1, to: '+21620123456', body: 'a'.repeat(200) }, depsOf(db, { twilioClient: twilioOk(sent), priceCache: pricesStub() })),
-    (e) => e.status === 402 && e.code === 'SMS_BALANCE_EMPTY' && e.extra.needed === 14 && e.extra.ratePerPart === 7 && e.extra.balance === 13
-      && /coûte 14 SMS, il vous en reste 13/.test(e.message) && /costs 14 SMS/.test(e.extra.messageEn) && /cuesta 14/.test(e.extra.messageEs) && /14/.test(e.extra.messageAr));
+  for (const to of ['+21620123456', '+33623984708', '+4915112345678']) {
+    await assert.rejects(S.sendSms({ companyId: C1, to, body: 'a'.repeat(200) }, depsOf(db, { twilioClient: twilioOk(sent), priceCache: noPrices() })),
+      (e) => e.status === 422 && e.code === 'SMS_COUNTRY_MISMATCH' && e.extra.lineIso === 'US' && /même pays : États-Unis/.test(e.message)
+        && /same country: United States/.test(e.extra.messageEn) && /mismo país/.test(e.extra.messageEs) && /البلد نفسه/.test(e.extra.messageAr));
+  }
   assert.equal(sent.length, 0);
-  assert.equal(db.wallets[0].sms, 13);
+  assert.equal(db.wallets[0].sms, 30);
   assert.equal(db.messages.length, 0);
 });
 
-test('autre pays : prix illisible -> refus « destination non disponible » (4 langues), aucun débit au hasard', async () => {
-  const db = fakeDb({ lines: [US_LINE()], balance: 100 });
-  const sent = [];
-  await assert.rejects(S.sendSms({ companyId: C1, to: '+212612345678', body: 'x' }, depsOf(db, { twilioClient: twilioOk(sent), priceCache: pricesStub() })),
-    (e) => e.status === 422 && e.code === 'SMS_DESTINATION_UNAVAILABLE' && /pays/.test(e.message) && /country/.test(e.extra.messageEn) && /país/.test(e.extra.messageEs) && /البلد/.test(e.extra.messageAr));
-  // Prix hors USD : même refus (la référence 0,1667 est en USD).
-  await assert.rejects(S.sendSms({ companyId: C1, to: '+33623984708', body: 'x' }, depsOf(db, { priceCache: pricesStub({ FR: { ...PRICES.FR, unit: 'EUR' } }) })), (e) => e.code === 'SMS_DESTINATION_UNAVAILABLE');
-  assert.equal(sent.length, 0);
-  assert.equal(db.wallets[0].sms, 100);
-});
-
-test('autre pays : ligne française -> GB (0,056) : 1 SMS par partie ; même indicatif (+1 US -> CA) : 1, sans lire les prix', async () => {
-  const db = fakeDb({ lines: [smsLine()], balance: 10 });
-  await S.sendSms({ companyId: C1, to: '+447700900123', body: 'x' }, depsOf(db, { priceCache: pricesStub() }));
-  assert.equal(db.wallets[0].sms, 9, 'FR -> GB : 0,056 <= 0,08335 -> 1');
-  const us = fakeDb({ lines: [US_LINE()], balance: 10 });
-  const asked = [];
-  await S.sendSms({ companyId: C1, to: '+14165550123', body: 'x' }, depsOf(us, { priceCache: pricesStub(PRICES, asked) }));
-  assert.equal(us.wallets[0].sms, 9);
+test('même pays : US -> CA refusé (pays exact, +1 partagé) ; US -> US accepté, 1 SMS par partie, prix jamais lus', async () => {
+  const db = fakeDb({ lines: [US_LINE()], balance: 10 });
+  const sent = []; const asked = [];
+  await assert.rejects(S.sendSms({ companyId: C1, to: '+14165550123', body: 'x' }, depsOf(db, { twilioClient: twilioOk(sent), priceCache: noPrices(asked) })),
+    (e) => e.status === 422 && e.code === 'SMS_COUNTRY_MISMATCH' && e.extra.lineIso === 'US' && e.extra.destinationIso === 'CA');
+  const out = await S.sendSms({ companyId: C1, to: '+14155550123', body: 'a'.repeat(200) }, depsOf(db, { twilioClient: twilioOk(sent), priceCache: noPrices(asked) }));
+  assert.equal(sent.length, 1);
+  assert.deepEqual([out.message.parts, out.message.charged, out.message.ratePerPart, out.balance], [2, 2, 1, 8]);
   assert.deepEqual(asked, []);
+  const ca = fakeDb({ lines: [smsLine({ phoneNumber: '+14165550100' })], balance: 5 });
+  await assert.rejects(S.sendSms({ companyId: C1, to: '+14155550123', body: 'x' }, depsOf(ca)), (e) => e.code === 'SMS_COUNTRY_MISMATCH' && e.extra.lineIso === 'CA' && /Canada/.test(e.message));
+  await S.sendSms({ companyId: C1, to: '+15145550199', body: 'x' }, depsOf(ca));
+  assert.equal(ca.wallets[0].sms, 4, 'CA -> CA : 1');
 });
 
-test('autre pays : surtaxé, invalide, indicatif inconnu toujours refusés ; refus Twilio rend les 7 SMS', async () => {
-  const db = fakeDb({ lines: [US_LINE()], balance: 20 });
-  const deps = depsOf(db, { priceCache: pricesStub() });
-  await assert.rejects(S.sendSms({ companyId: C1, to: '+33899123456', body: 'x' }, deps), (e) => e.status === 422 && e.extra.reason === 'premium_rate');
-  await assert.rejects(S.sendSms({ companyId: C1, to: '+882123456789', body: 'x' }, deps), (e) => e.status === 422 && e.extra.reason === 'premium_rate');
-  await assert.rejects(S.sendSms({ companyId: C1, to: '+0612', body: 'x' }, deps), (e) => e.status === 422 && e.code === 'invalid_number');
-  const twilioClient = { messages: { create: async () => { const e = new Error('geo'); e.code = 21408; throw e; } } };
-  await assert.rejects(S.sendSms({ companyId: C1, to: '+21620123456', body: 'x' }, depsOf(db, { twilioClient, priceCache: pricesStub() })), (e) => e.status === 502 && e.code === 'SMS_SEND_FAILED' && e.extra.balance === 20);
-  assert.equal(db.wallets[0].sms, 20);
+test('même pays : +1 dont le pays est indéterminé (indicatif régional 200) -> refusé, jamais deviné US', async () => {
+  assert.equal(S.smsCountryOf('+12005550123'), null);
+  const db = fakeDb({ lines: [US_LINE()], balance: 10 });
+  const sent = [];
+  await assert.rejects(S.sendSms({ companyId: C1, to: '+12005550123', body: 'x' }, depsOf(db, { twilioClient: twilioOk(sent) })),
+    (e) => e.status === 422 && e.code === 'SMS_COUNTRY_MISMATCH' && e.extra.lineIso === 'US' && e.extra.destinationIso === null);
+  assert.equal(sent.length, 0);
+  assert.equal(db.wallets[0].sms, 10);
 });
 
-test('devis : coût par partie et total, solde suffisant ou non ; même pays sans prix ; segments bornés', async () => {
+test('même pays : ligne française -> GB refusé ; FR -> FR 1 SMS ; surtaxé / invalide toujours refusés avec leur propre code', async () => {
+  const db = fakeDb({ lines: [smsLine()], balance: 10 });
+  await assert.rejects(S.sendSms({ companyId: C1, to: '+447700900123', body: 'x' }, depsOf(db)), (e) => e.code === 'SMS_COUNTRY_MISMATCH' && e.extra.lineIso === 'FR' && /France/.test(e.message));
+  await S.sendSms({ companyId: C1, to: '+33623984708', body: 'x' }, depsOf(db));
+  assert.equal(db.wallets[0].sms, 9);
+  await assert.rejects(S.sendSms({ companyId: C1, to: '+33899123456', body: 'x' }, depsOf(db)), (e) => e.status === 422 && e.extra.reason === 'premium_rate');
+  await assert.rejects(S.sendSms({ companyId: C1, to: '+882123456789', body: 'x' }, depsOf(db)), (e) => e.status === 422 && e.extra.reason === 'premium_rate');
+  await assert.rejects(S.sendSms({ companyId: C1, to: '+0612', body: 'x' }, depsOf(db)), (e) => e.status === 422 && e.code === 'invalid_number');
+  assert.equal(db.wallets[0].sms, 9);
+});
+
+test('même pays : pays exact (smsCountryOf / sameSmsCountry)', () => {
+  assert.equal(S.smsCountryOf('+16283383880'), 'US');
+  assert.equal(S.smsCountryOf('+14165550123'), 'CA');
+  assert.equal(S.smsCountryOf('+447700900123'), 'GB', 'plage fictive Ofcom : repli sur la table des indicatifs');
+  assert.equal(S.sameSmsCountry('+16283383880', '+12125550123').same, true);
+  assert.equal(S.sameSmsCountry('+16283383880', '+14165550123').same, false);
+  assert.equal(S.sameSmsCountry('+33612345678', '+33142000001').same, true);
+  assert.equal(S.sameSmsCountry('+262692123456', '+33612345678').same, false, 'La Réunion ≠ France métropolitaine');
+});
+
+test('devis : même pays 1 SMS par partie ; autre pays allowed:false + SMS_COUNTRY_MISMATCH (200) ; segments bornés ; rien débité', async () => {
   const db = fakeDb({ lines: [US_LINE()], balance: 30 });
-  const q = await S.quoteSms({ companyId: C1, to: '+21620123456', segments: 5 }, depsOf(db, { priceCache: pricesStub() }));
-  assert.deepEqual(q, { to: '+21620123456', sameCountry: false, lineIso: 'US', destinationIso: 'TN', ratePerPart: 7, parts: 5, total: 35, balance: 30, enough: false });
-  const same = await S.quoteSms({ companyId: C1, to: '+14155550123' }, depsOf(db, { priceCache: pricesStub({}) }));
-  assert.deepEqual([same.sameCountry, same.ratePerPart, same.parts, same.total, same.enough], [true, 1, 1, 1, true]);
-  await assert.rejects(S.quoteSms({ companyId: C1, to: '+33623984708', segments: 11 }, depsOf(db, { priceCache: pricesStub() })), (e) => e.status === 400);
-  await assert.rejects(S.quoteSms({ companyId: C1, to: '+33899123456' }, depsOf(db, { priceCache: pricesStub() })), (e) => e.status === 422 && e.extra.reason === 'premium_rate');
+  const q = await S.quoteSms({ companyId: C1, to: '+21620123456', segments: 5 }, depsOf(db));
+  assert.equal(q.allowed, false);
+  assert.equal(q.code, 'SMS_COUNTRY_MISMATCH');
+  assert.deepEqual([q.to, q.sameCountry, q.lineIso, q.destinationIso, q.balance], ['+21620123456', false, 'US', 'TN', 30]);
+  assert.match(q.message, /même pays : États-Unis/);
+  const ca = await S.quoteSms({ companyId: C1, to: '+14165550123' }, depsOf(db));
+  assert.deepEqual([ca.allowed, ca.destinationIso], [false, 'CA']);
+  const same = await S.quoteSms({ companyId: C1, to: '+14155550123', segments: 3 }, depsOf(db));
+  assert.deepEqual([same.allowed, same.sameCountry, same.ratePerPart, same.parts, same.total, same.enough], [true, true, 1, 3, 3, true]);
+  await assert.rejects(S.quoteSms({ companyId: C1, to: '+14155550123', segments: 11 }, depsOf(db)), (e) => e.status === 400);
+  await assert.rejects(S.quoteSms({ companyId: C1, to: '+33899123456' }, depsOf(db)), (e) => e.status === 422 && e.extra.reason === 'premium_rate');
   assert.equal(db.wallets[0].sms, 30, 'un devis ne débite rien');
+});
+
+test('route POST /send : autre pays -> 422 SMS_COUNTRY_MISMATCH avec pays et textes', async () => {
+  const db = fakeDb({ lines: [US_LINE()], balance: 30 });
+  const c = createSmsController({ guard: async () => ({ userId: 'u1' }), service: { sendSms: (a) => S.sendSms(a, depsOf(db)) } });
+  const res = { code: 200, body: null, status(n) { this.code = n; return this; }, json(b) { this.body = b; return this; } };
+  await c.send({ body: { companyId: C1, to: '+33623984708', body: 'x' }, user: { userId: 'u1' } }, res);
+  assert.equal(res.code, 422);
+  assert.deepEqual([res.body.code, res.body.lineIso, res.body.destinationIso], ['SMS_COUNTRY_MISMATCH', 'US', 'FR']);
+  assert.match(res.body.messageEn, /same country/);
+  assert.equal(db.wallets[0].sms, 30);
 });
 
 test('route GET /quote : société vérifiée, paramètres transmis', async () => {
