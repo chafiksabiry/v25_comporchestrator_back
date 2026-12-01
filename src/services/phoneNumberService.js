@@ -7,7 +7,10 @@ import { sameNumberZone } from '../utils/numberZone.js';
 import { PhoneNumber } from '../models/PhoneNumber.js';
 import { cancelLineSubscription } from './phoneLineSubscription.js';
 import { config } from '../config/env.js';
+import { resolveGbMobileBundle } from './gbMobileBundle.js';
 import { foreignHarxHost, inboundWebhookUrls } from './inboundWebhook.js';
+import { smsCapable, smsWebhookUrls } from './smsLine.js';
+import { isPremiumRate } from './outboundDestinations.js';
 import telnyx from 'telnyx';
 import twilio from 'twilio';
 import axios from 'axios';
@@ -27,7 +30,7 @@ export const NO_LOCAL_BUNDLE_COUNTRIES = Object.freeze(['US', 'CA']);
 export const INVENTORY_FRIENDLY_PREFIX = 'Gig Number:';
 
 /** Réglages voix d'un numéro de l'inventaire relevés à sa prise, rétablis s'il est remis en stock (voir returnToInventory). */
-const INVENTORY_STOCK_FIELDS = ['friendlyName', 'voiceUrl', 'voiceMethod', 'voiceFallbackUrl', 'voiceApplicationSid', 'statusCallback'];
+const INVENTORY_STOCK_FIELDS = ['friendlyName', 'voiceUrl', 'voiceMethod', 'voiceFallbackUrl', 'voiceApplicationSid', 'statusCallback', 'smsUrl', 'smsMethod'];
 
 const inventoryStockSnapshot = (n) => {
   const snap = { sid: n?.sid || null, claimedAt: new Date().toISOString() };
@@ -36,6 +39,29 @@ const inventoryStockSnapshot = (n) => {
   }
   return snap;
 };
+
+/**
+ * SMS (maquette validée le 28/11/2026) : numéros proposés AVEC SMS en plus des numéros sans SMS, dans une seule liste :
+ *  - France : +339 (non géographiques, dossier « France: National - Business ») en plus des géographiques +331–5 (sans SMS) ;
+ *  - Royaume-Uni : mobiles +447 (jamais +4470) en plus des géographiques (sans SMS) ;
+ *  - États-Unis / Canada : capacité lue chez Twilio (tous avec SMS).
+ * Les 09 ne sont pas géographiques : une recherche par ville les ajoute quand même.
+ */
+export const isFrenchSmsNumber = (e164) => /^\+339\d{8}$/.test(String(e164 || ''));
+export const isUkMobileNumber = (e164) => /^\+447[1-9]\d{8}$/.test(String(e164 || '')) && !isPremiumRate(String(e164));
+
+/** Alterne numéros avec et sans SMS (les deux options visibles en tête de liste), ordre conservé dans chaque groupe. */
+export function interleaveBySms(numbers) {
+  const withSms = numbers.filter((n) => n.sms);
+  const without = numbers.filter((n) => !n.sms);
+  if (!withSms.length || !without.length) return numbers;
+  const out = [];
+  for (let i = 0; i < Math.max(withSms.length, without.length); i++) {
+    if (withSms[i]) out.push(withSms[i]);
+    if (without[i]) out.push(without[i]);
+  }
+  return out;
+}
 
 /** Nombre de numéros d'une zone française en dessous duquel la recherche par ville est complétée par le préfixe de la zone. */
 export const MIN_ZONE_RESULTS = 12;
@@ -237,17 +263,20 @@ class PhoneNumberService {
       locality: number.locality,
       region: number.region,
       isoCountry: number.isoCountry,
-      type: 'local',
+      type: countryCode === 'GB' && isUkMobileNumber(number.phoneNumber) ? 'mobile' : 'local',
+      // Capacité SMS lue chez Twilio au moment de la recherche (« SMS offerts » / « Sans SMS » à l'écran).
+      sms: smsCapable(number.capabilities),
       capabilities: {
         voice: number.capabilities?.voice,
-        SMS: number.capabilities?.SMS,
+        SMS: smsCapable(number.capabilities),
+        sms: smsCapable(number.capabilities),
         MMS: number.capabilities?.MMS
       }
     });
 
-    const listWithTimeout = (searchOptions) =>
+    const listWithTimeout = (searchOptions, kind = 'local') =>
       Promise.race([
-        this.twilioClient.availablePhoneNumbers(countryCode).local.list(searchOptions),
+        this.twilioClient.availablePhoneNumbers(countryCode)[kind].list(searchOptions),
         new Promise((_, reject) =>
           setTimeout(() => reject(new Error('Twilio search timeout')), 25000)
         )
@@ -295,6 +324,28 @@ class PhoneNumberService {
         numbers = inZone;
       }
 
+      // Numéros AVEC SMS (28/11/2026) : France +339 (catalogue « local » de Twilio), Royaume-Uni mobiles +447.
+      // Une panne de ce catalogue n'empêche jamais la liste des numéros sans SMS.
+      const extra = [];
+      if (countryCode === 'FR') {
+        try {
+          // Constat recette du 28/11 : Twilio range les +339 dans le catalogue « local » (le catalogue « national » FR répond 404).
+          extra.push(...(await listWithTimeout({ limit: pageSize, pageSize, voiceEnabled: true, smsEnabled: true, contains: '+339' }, 'local')));
+        } catch (e) {
+          console.warn('[telephony] numéros +339 indisponibles :', e?.message || e);
+        }
+      } else if (countryCode === 'GB') {
+        try {
+          extra.push(...(await listWithTimeout({ limit: pageSize, pageSize, voiceEnabled: true, smsEnabled: true }, 'mobile')));
+        } catch (e) {
+          console.warn('[telephony] mobiles +447 indisponibles :', e?.message || e);
+        }
+      }
+      if (extra.length) {
+        const seenNumbers = new Set(numbers.map((n) => n.phoneNumber));
+        for (const n of extra) if (!seenNumbers.has(n.phoneNumber)) { seenNumbers.add(n.phoneNumber); numbers.push(n); }
+      }
+
       // Twilio's "local" search bucket sometimes returns numbers that legally
       // require a DIFFERENT regulatory bundle than the one we have approved
       // (e.g. for FR, +33 9 numbers are non-geographic and need a separate
@@ -303,6 +354,8 @@ class PhoneNumberService {
       // pays for a line Twilio will refuse (error 21649).
       const compatible = numbers.filter((n) =>
         this.isCompatibleWithLocalBundle(n.phoneNumber, countryCode) && !isRejectedRange(n.phoneNumber)
+        // +339 et mobiles britanniques : proposés seulement AVEC SMS (c'est leur raison d'être, « SMS offerts »).
+        && !((isFrenchSmsNumber(n.phoneNumber) || isUkMobileNumber(n.phoneNumber)) && !smsCapable(n.capabilities))
       );
 
       if (compatible.length !== numbers.length) {
@@ -318,7 +371,8 @@ class PhoneNumberService {
         );
       }
 
-      return compatible.slice(0, limit).map(mapNumber);
+      const mapped = compatible.map(mapNumber);
+      return (countryCode === 'FR' || countryCode === 'GB' ? interleaveBySms(mapped) : mapped).slice(0, limit);
     } catch (error) {
       console.error('❌ Error in searchTwilioNumbers:', error);
       if (error.code === 'REGULATORY_BUNDLE_REQUIRED') {
@@ -358,9 +412,10 @@ class PhoneNumberService {
       const m = raw.match(/^\+33(\d)/);
       if (!m) return true;
       const firstDigit = m[1];
-      // Geographic landlines: +331 (IDF) … +335
-      return ['1', '2', '3', '4', '5'].includes(firstDigit);
+      // Geographic landlines: +331 (IDF) … +335 ; +339 (non géographique) : dossier « France: National - Business » (SMS, 28/11/2026).
+      return ['1', '2', '3', '4', '5'].includes(firstDigit) || (isFrenchSmsNumber(raw) && Boolean(config.twilioFrenchNationalBundleSid));
     }
+    if (cc === 'GB' && raw.startsWith('+447')) return isUkMobileNumber(raw);
 
     // No extra filter for other countries yet.
     return true;
@@ -686,7 +741,8 @@ class PhoneNumberService {
       isoCountry: cc,
       type: 'local',
       inventory: true,
-      capabilities: { voice: n.capabilities?.voice !== false, SMS: Boolean(n.capabilities?.sms ?? n.capabilities?.SMS), MMS: Boolean(n.capabilities?.mms ?? n.capabilities?.MMS) },
+      sms: smsCapable(n.capabilities),
+      capabilities: { voice: n.capabilities?.voice !== false, SMS: smsCapable(n.capabilities), sms: smsCapable(n.capabilities), MMS: Boolean(n.capabilities?.mms ?? n.capabilities?.MMS) },
     }));
   }
 
@@ -732,20 +788,31 @@ class PhoneNumberService {
         ...(inbound || {}),
       };
 
-      // Mobile britannique (+447, NOMAD Traveler) : aucune exigence d'adresse chez Twilio (vérifié le 26/11) ; le dossier GB « local »
-      // ne lui correspond pas (21649) : il n'est jamais joint à un mobile.
+      // Mobile britannique (+447, NOMAD Traveler) : Twilio exige un dossier « mobile » (21649 constaté le 29/11) ; le dossier GB « local »
+      // ne lui correspond pas : chacun reçoit le sien.
       const gbLocal = phoneNumber.startsWith('+44') && !phoneNumber.startsWith('+447');
+      const gbMobile = phoneNumber.startsWith('+447');
+      // France +339 (SMS, 28/11/2026) : dossier « France: National - Business » et son adresse d'abord ; en cas de refus (21649), le dossier Local.
+      const frNational = isFrenchSmsNumber(phoneNumber) && Boolean(config.twilioFrenchNationalBundleSid);
+      // Dossier GB mobile : variable prioritaire, sinon dossier `twilio-approved` GB / mobile / business trouvé chez Twilio (29/11/2026).
+      const gbMobileAuto = gbMobile && !bundleSid && !config.twilioGbMobileBundleSid
+        ? await resolveGbMobileBundle({ twilioClient: this.twilioClient }).catch(() => null)
+        : null;
       const currentBundleSid = bundleSid
+        || (frNational ? config.twilioFrenchNationalBundleSid : null)
         || (phoneNumber.startsWith('+33') ? config.twilioFrenchBundleSid : null)
-        || (gbLocal ? config.twilioGbBundleSid || null : null);
+        || (gbLocal ? config.twilioGbBundleSid || null : null)
+        || (gbMobile ? config.twilioGbMobileBundleSid || gbMobileAuto?.bundleSid || null : null);
       const currentAddressSid = addressSid
+        || (frNational ? config.twilioFrenchNationalAddressSid || null : null)
         || (phoneNumber.startsWith('+33') ? config.twilioFrenchAddressSid : null)
-        || (gbLocal ? config.twilioGbAddressSid || null : null);
+        || (gbLocal ? config.twilioGbAddressSid || null : null)
+        || (gbMobile ? (config.twilioGbMobileBundleSid ? config.twilioGbMobileAddressSid : gbMobileAuto?.addressSid) || null : null);
 
       // Fail early (before Twilio IncomingPhoneNumbers.create) when the
       // configured FR bundle is not a "local" regulation — same 21649 Twilio
       // would return, so the controller can refund the payment.
-      if (!inventory?.claimable && currentBundleSid && phoneNumber.startsWith('+33')) {
+      if (!inventory?.claimable && currentBundleSid && phoneNumber.startsWith('+33') && !frNational) {
         if (!this.isCompatibleWithLocalBundle(phoneNumber, 'FR')) {
           const err = new Error(
             `Bundle [${currentBundleSid}] does not have the correct regulation type to provision this number`
@@ -776,6 +843,11 @@ class PhoneNumberService {
       } catch (firstError) {
         // Twilio classe certains numéros +33 1… « national » : ils exigent le dossier National, pas le dossier Local.
         const nationalBundle = config.twilioFrenchNationalBundleSid;
+        // +339 refusé avec le dossier National : nouvel essai avec le dossier Local (Twilio range certains +339 en « local »).
+        if (firstError?.code === 21649 && !bundleSid && frNational && config.twilioFrenchBundleSid && config.twilioFrenchBundleSid !== currentBundleSid) {
+          console.warn(`[telephony] ${phoneNumber} refusé avec le dossier National (21649) : nouvel essai avec le dossier Local.`);
+          purchasedNumber = await this.twilioClient.incomingPhoneNumbers.create({ ...purchaseOptions, bundleSid: config.twilioFrenchBundleSid, addressSid: config.twilioFrenchAddressSid });
+        } else {
         const canRetry = firstError?.code === 21649 && !bundleSid && phoneNumber.startsWith('+33')
           && nationalBundle && nationalBundle !== currentBundleSid;
         if (!canRetry) throw firstError;
@@ -822,6 +894,19 @@ class PhoneNumberService {
         }
         if (lastError) throw lastError;
         console.log('[telephony] achat réussi avec le dossier National.');
+        }
+      }
+      // SMS (28/11/2026) : capacité lue chez Twilio sur le numéro acheté ; s'il a les SMS, ses SMS entrants arrivent sur CET environnement.
+      if (smsCapable(purchasedNumber?.capabilities)) {
+        const smsUrls = webhookUrls === undefined ? smsWebhookUrls() : null;
+        if (smsUrls && purchasedNumber?.sid && (purchasedNumber.smsUrl !== smsUrls.smsUrl)) {
+          try {
+            await this.twilioClient.incomingPhoneNumbers(String(purchasedNumber.sid)).update(smsUrls);
+            purchasedNumber = { ...purchasedNumber, smsUrl: smsUrls.smsUrl, phoneNumber: purchasedNumber.phoneNumber, sid: purchasedNumber.sid, capabilities: purchasedNumber.capabilities };
+          } catch (smsErr) {
+            console.warn(`[telephony] SMS entrants non branchés pour ${phoneNumber} :`, smsErr?.message || smsErr);
+          }
+        }
       }
       console.log('✅ Twilio purchase successful:', JSON.stringify(purchasedNumber, null, 2));
     } catch (twilioError) {
@@ -844,10 +929,11 @@ class PhoneNumberService {
       twilioId: purchasedNumber.sid,
       provider: 'twilio',
       status: 'active',
+      // Capacités lues chez Twilio sur le numéro acheté (avant le 28/11/2026, SMS et MMS étaient marqués d'office).
       features: {
-        voice: true,
-        sms: true,
-        mms: true
+        voice: purchasedNumber?.capabilities?.voice !== false,
+        sms: smsCapable(purchasedNumber?.capabilities),
+        mms: Boolean(purchasedNumber?.capabilities?.mms ?? purchasedNumber?.capabilities?.MMS)
       },
       gigId,
       companyId,
@@ -869,7 +955,9 @@ class PhoneNumberService {
         ...(isTrial ? { trial: { granted: true, expiresAt: trialExpiresAt } } : {}),
         // Numéro venu de l'inventaire HARX (pas commandé neuf) : un achat qui échoue le REMET EN STOCK (returnToInventory), il n'est pas rendu à Twilio.
         ...(inventorySnapshot ? { inventory: inventorySnapshot } : {}),
-        ...(inbound ? { inboundWebhook: inbound.voiceUrl } : {})
+        ...(inbound ? { inboundWebhook: inbound.voiceUrl } : {}),
+        smsCheckedAt: new Date(),
+        ...(purchasedNumber?.smsUrl && smsCapable(purchasedNumber?.capabilities) ? { smsWebhook: purchasedNumber.smsUrl } : {})
       }
     };
 

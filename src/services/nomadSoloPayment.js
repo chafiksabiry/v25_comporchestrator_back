@@ -117,11 +117,13 @@ export async function numberStillAvailable({ phoneNumber, country }, { service }
   let readOne = false;
   for (const cc of peers) {
     try {
-      // Mobile britannique (+447, numéros NOMAD Traveler) : catalogue des mobiles, pas celui des numéros locaux.
-      const type = cc === 'GB' && /^\+447/.test(phoneNumber) ? 'mobile' : 'local';
-      const list = await svc.twilioClient.availablePhoneNumbers(cc)[type].list({ contains, limit: 50 });
-      readOne = true;
-      if ((list || []).some((n) => n.phoneNumber === phoneNumber)) return { available: true, inventory: false };
+      // Mobile britannique (+447) : catalogue des mobiles ; France +339 (SMS, 28/11/2026) : catalogue « local », comme les géographiques.
+      const types = cc === 'GB' && /^\+447/.test(phoneNumber) ? ['mobile'] : ['local'];
+      for (const type of types) {
+        const list = await svc.twilioClient.availablePhoneNumbers(cc)[type].list({ contains, limit: 50 });
+        readOne = true;
+        if ((list || []).some((n) => n.phoneNumber === phoneNumber)) return { available: true, inventory: false };
+      }
     } catch (e) {
       console.warn('[nomad] revérification Twilio illisible :', e?.message || e);
     }

@@ -6,6 +6,7 @@ import WalletCompany from '../models/WalletCompany.js';
 import WalletCompanyEntry from '../models/WalletCompanyEntry.js';
 import { notifyCompany } from './companyNotificationService.js';
 import { creditBundle } from './bundlePurchase.js';
+import { stripeSessionMismatch } from './paymentVerification.js';
 
 export async function fulfillWalletDeposit(payment) {
   const euros = Number((payment.amount / 100).toFixed(2));
@@ -110,6 +111,23 @@ export async function fulfillTokensPurchase(payment) {
   };
 }
 
+/** Pack de SMS (28/11/2026) : crédite le solde de SMS (séparé des minutes) ; appelé une seule fois par fulfillCompanyPaymentOnce. */
+export async function fulfillSmsPurchase(payment) {
+  const sms = Math.round(Number(payment.quantity || 0));
+  if (sms <= 0) throw new Error('Invalid SMS quantity on payment');
+  const { creditSms } = await import('./smsService.js');
+  const wallet = await creditSms(payment.companyId, sms, { purchased: true });
+  await notifyCompany({
+    companyId: payment.companyId,
+    key: `payment-${payment._id}`,
+    kind: 'sms',
+    title: 'SMS ajoutés',
+    message: `${sms.toLocaleString('fr-FR')} SMS ont été ajoutés. Solde : ${Number(wallet?.sms || 0).toLocaleString('fr-FR')} SMS.`,
+    actionPath: '/app/sms',
+  });
+  return { sms: wallet?.sms ?? null, purchasedSms: wallet?.purchasedSms ?? null, credited: sms };
+}
+
 /** Pack minutes + jetons : crédite chaque solde une seule fois (voir bundlePurchase.js). */
 export async function fulfillBundlePurchase(payment) {
   const flag = (name) => `meta.${name}`;
@@ -150,6 +168,7 @@ export async function fulfillCompanyPaymentOnce(payment) {
     else if (payment.purpose === 'minutes_purchase') result = await fulfillMinutesPurchase(payment);
     else if (payment.purpose === 'tokens_purchase') result = await fulfillTokensPurchase(payment);
     else if (payment.purpose === 'bundle_purchase') result = await fulfillBundlePurchase(payment);
+    else if (payment.purpose === 'sms_purchase') result = await fulfillSmsPurchase(payment);
     // NOMAD Traveler (paiement unique) : abonnement local de 21 jours, 30 minutes incluses, achat du numéro choisi.
     else if (payment.purpose === 'traveler_purchase') result = await (await import('./nomadTraveler.js')).fulfillTravelerPurchase(payment);
     else {
@@ -213,6 +232,13 @@ async function fulfillStripeCompanyPaymentSession(session) {
   }
   if (payment.fulfilledAt) {
     return { skipped: true, reason: 'already fulfilled', paymentId: String(payment._id) };
+  }
+  // Mêmes contrôles que POST /payments/checkout/confirm (29/11/2026) : session de CE paiement, payment_status « paid »
+  // (« complete » ne suffit pas), même montant et même devise. Sinon rien n'est crédité et le paiement reste tel quel.
+  const mismatch = stripeSessionMismatch(session, payment);
+  if (mismatch) {
+    console.warn(`[payments] webhook Stripe refusé pour le paiement ${payment._id} (session ${session.id}) : ${mismatch}`);
+    return { skipped: true, reason: mismatch, paymentId: String(payment._id) };
   }
 
   if (payment.status !== 'succeeded') {

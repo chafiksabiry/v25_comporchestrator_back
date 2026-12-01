@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
+import { parsePhoneNumberFromString } from 'libphonenumber-js/max';
 import { companyCountry, companyCountryRaw, normalizeCountryCode } from '../middleware/companyScope.js';
 import { currencyForCountry, normalizeCurrency, oneShotCurrencyForCountry } from './currency.js';
 import { offerCustomerCurrency } from './phoneLineSubscription.js';
@@ -104,6 +105,53 @@ export async function phoneLineCurrency(req, companyId, { monthly = false, hintC
   return { currency: FALLBACK_PURCHASE_CURRENCY, source: 'fallback' };
 }
 
+/**
+ * Devise des achats liés à la ligne selon le PAYS DU NUMÉRO (même règle que NOMAD Traveler : US 9,99 $, UK 9,99 £, FR 9,99 €) :
+ * US -> USD, Canada -> CAD (montants CAD existants : 30 min = 8 $ CA, 30 SMS = 8 $ CA), +44 (GB, et GG/JE/IM) -> GBP, tout autre pays lisible (France, Union européenne…) -> EUR. Renvoie null (on garde la chaîne existante) si :
+ *  - aucun numéro lisible ;
+ *  - plusieurs lignes dont les devises diffèrent (centre multi-pays).
+ * @param {string[]} numbers numéros E.164 des lignes actives
+ * @returns {'USD'|'CAD'|'GBP'|'EUR'|null}
+ */
+export function currencyOfLineNumbers(numbers) {
+  const found = new Set();
+  for (const n of numbers || []) {
+    let parsed;
+    try { parsed = parsePhoneNumberFromString(String(n || '')); } catch { parsed = undefined; }
+    const country = parsed?.country || '';
+    // +44 : livre sterling, y compris les plages que la bibliothèque rattache à Guernesey, Jersey ou l'île de Man (ex. +447911…).
+    if (parsed?.countryCallingCode === '44') { found.add('GBP'); continue; }
+    // +1 : dollar US (États-Unis), dollar canadien (Canada, décision du 29/11 : montants CAD existants) ; autres pays du +1 : chaîne existante.
+    if (parsed?.countryCallingCode === '1') {
+      if (country === 'US') { found.add('USD'); continue; }
+      if (country === 'CA') { found.add('CAD'); continue; }
+      return null;
+    }
+    if (!country) return null;
+    found.add('EUR');
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
+/**
+ * Devise du pays du numéro de la ligne de l'achat, sinon null (voir `currencyOfLineNumbers`).
+ *  1. `phoneNumberId` (ligne ACHETÉE, envoyée par le portail) : seulement une ligne ACTIVE de CETTE société, jamais celle d'autrui ;
+ *  2. sinon (ligne absente, inconnue, d'une autre société, ou pays sans devise) : toutes les lignes actives de la société, si elles
+ *     ont une seule devise (règle du 29/11 avant la décision « ligne achetée »).
+ */
+export async function lineNumberCurrency(companyId, deps = {}, { phoneNumberId } = {}) {
+  if (!mongoose.Types.ObjectId.isValid(String(companyId || ''))) return null;
+  const PhoneNumber = deps.PhoneNumber || (await import('../models/PhoneNumber.js')).PhoneNumber;
+  const company = new mongoose.Types.ObjectId(String(companyId));
+  if (phoneNumberId && mongoose.Types.ObjectId.isValid(String(phoneNumberId))) {
+    const line = await PhoneNumber.findOne({ _id: new mongoose.Types.ObjectId(String(phoneNumberId)), companyId: company, status: 'active' }).select('phoneNumber').lean();
+    const own = line ? currencyOfLineNumbers([line.phoneNumber]) : null;
+    if (own) return own;
+  }
+  const lines = await PhoneNumber.find({ companyId: company, status: 'active' }).select('phoneNumber').lean();
+  return currencyOfLineNumbers((lines || []).map((l) => l.phoneNumber));
+}
+
 /** Devise du NOMAD Traveler EN COURS de la société (devise de son paiement unique), sinon null. */
 async function defaultTravelerCurrency(companyId) {
   const { Subscription } = await import('../models/Subscription.js');
@@ -118,6 +166,9 @@ async function defaultTravelerCurrency(companyId) {
  * Devise (EUR, USD ou GBP) d'une recharge de minutes ou de jetons NOMAD (décision du 26/11/2026) : celle de l'ABONNEMENT du client,
  * plus de packs toujours en EUR. Même chiffre dans les trois devises (30 min pour 5 €, 5 $ ou 5 £).
  *  1. appelant identifié ET membre de la société (lecture du pays par `lookup`, qui le vérifie), sinon EUR ;
+ *  1 bis. PAYS DU NUMÉRO de la ligne active (constat du 29/11/2026 : société UK, Traveler payé en £, ligne +1 -> packs en £) :
+ *     US -> USD, Canada -> CAD, GB -> GBP, FR/UE -> EUR (`lineNumberCurrency`) ; ligne ACHETÉE (`phoneNumberId`) d'abord, sinon
+ *     toutes les lignes actives si une seule devise ; aucune ligne ou devises différentes : étapes suivantes ;
  *  2. NOMAD Traveler en cours : devise de son paiement unique (celle du pays du numéro choisi : $, £ ou €) ;
  *  3. devise du client Stripe de l'abonnement d'offre (NOMAD), si c'est EUR, USD, GBP ou CAD ;
  *  4. sinon devise du pays de la société (GB -> GBP, US -> USD, sinon EUR ; Canada : EUR, aucun montant CAD décidé).
@@ -125,7 +176,7 @@ async function defaultTravelerCurrency(companyId) {
  * Abonnement en dollars canadiens : CAD (30 min = 8 $ CA).
  * @returns {Promise<'EUR'|'USD'|'GBP'|'CAD'>}
  */
-export async function offerPurchaseCurrency(req, companyId, { lookup = companyCountry, customerCurrency = offerCustomerCurrency, travelerCurrency = defaultTravelerCurrency, dbReady = () => mongoose.connection.readyState === 1 } = {}) {
+export async function offerPurchaseCurrency(req, companyId, { lookup = companyCountry, customerCurrency = offerCustomerCurrency, travelerCurrency = defaultTravelerCurrency, lineCurrency = lineNumberCurrency, phoneNumberId, dbReady = () => mongoose.connection.readyState === 1 } = {}) {
   try {
     if (!companyId || !identifyCaller(req)) return FALLBACK_PURCHASE_CURRENCY;
     const country = await lookup(req, String(companyId));
@@ -134,7 +185,10 @@ export async function offerPurchaseCurrency(req, companyId, { lookup = companyCo
     let fixed = null;
     // Base non connectée (démarrage, tests) : pas de lecture de l'abonnement, devise du pays (comme avant).
     if (dbReady()) {
-      // Traveler d'abord : son client Stripe peut garder la devise d'un ancien abonnement NOMAD (ex. EUR) alors que Traveler a été payé en £.
+      // Pays du numéro de la ligne active d'abord : un achat lié à la ligne se paie dans la devise de son pays (règle NOMAD Traveler).
+      try { fixed = ok(await lineCurrency(String(companyId), {}, { phoneNumberId })); } catch { fixed = null; }
+      if (fixed) return fixed;
+      // Puis Traveler : son client Stripe peut garder la devise d'un ancien abonnement NOMAD (ex. EUR) alors que Traveler a été payé en £.
       try { fixed = ok(await travelerCurrency(String(companyId))); } catch { fixed = null; }
       if (fixed) return fixed;
       try { fixed = ok(await customerCurrency(String(companyId))); } catch { fixed = null; }

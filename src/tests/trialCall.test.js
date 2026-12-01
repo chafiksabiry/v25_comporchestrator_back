@@ -186,9 +186,19 @@ test('Lookup : numéro VoIP / fixe / autre pays refusé sans SMS ; résultat mis
   // Format refusé gratuitement (fixe selon libphonenumber, autre pays) avant Turnstile / Lookup.
   const fixe = await call(c.otpSend, mkReq({ body: { phone: '+33184800043', country: 'FR', deviceId: DEVICE, turnstileToken: 'tok' } }));
   assert.equal(fixe.body.code, 'not_mobile');
-  const gb = await call(c.otpSend, mkReq({ body: { phone: '+447400123456', country: 'FR', deviceId: DEVICE, turnstileToken: 'tok' } }));
-  assert.equal(gb.body.code, 'phone_country');
+  // Saisie nationale d'un numéro d'un autre pays : toujours lue dans le pays de l'essai.
+  const nat = await call(c.otpSend, mkReq({ body: { phone: '07400 123456', country: 'FR', deviceId: DEVICE, turnstileToken: 'tok' } }));
+  assert.notEqual(nat.code, 200);
   assert.equal(sms.length, 0);
+});
+
+test('mobile d’un autre pays (décision du 29/11) : un mobile français reçoit le code d’un essai au Royaume-Uni', async () => {
+  const c = controller();
+  lineType = 'mobile';
+  const r = await call(c.otpSend, mkReq({ body: { phone: ME, country: 'GB', deviceId: DEVICE, turnstileToken: 'tok' } }));
+  assert.equal(r.code, 200);
+  assert.equal(sms.length, 1);
+  assert.equal(sms[0].to, ME);
 });
 
 test('OTP : un SMS par le service de messagerie, code à 6 chiffres jamais conservé en clair, 5 essais puis blocage', async () => {

@@ -5,7 +5,7 @@ import TokensCompany from '../models/TokensCompany.js';
 import TokensUsageLedger from '../models/TokensUsageLedger.js';
 import CompanyPayment from '../models/CompanyPayment.js';
 import {
-  CSV_MAX_ROWS, QueryError, buildMinutesRows, buildTokensRows, inPeriod, paginate, parseQuery, sortWithBalances, summarize, toCsv,
+  CSV_MAX_ROWS, QueryError, buildMinutesRows, buildSmsRows, buildTokensRows, inPeriod, paginate, parseQuery, sortWithBalances, summarize, toCsv,
 } from '../services/consumptionJournal.js';
 
 /**
@@ -32,6 +32,20 @@ function cap(docs, max, dateOf) {
 }
 
 const defaultLoaders = {
+  async sms(companyId) {
+    const oid = toOid(companyId);
+    if (!oid) return { wallet: null, payments: [], messages: [] };
+    const max = maxSourceRows();
+    const [{ default: SmsCompany }, { default: SmsMessage }] = await Promise.all([import('../models/SmsCompany.js'), import('../models/SmsMessage.js')]);
+    const [wallet, payments, messages] = await Promise.all([
+      SmsCompany.findOne({ companyId: oid }).select('sms').lean(),
+      CompanyPayment.find({ companyId: oid, status: 'succeeded', purpose: 'sms_purchase' }).sort({ fulfilledAt: -1 }).limit(max + 1).lean(),
+      SmsMessage.find({ companyId: oid, direction: 'outbound', charged: { $gt: 0 } }).select('direction parts charged ratePerPart destinationIso refundedAt createdAt counterpart status').sort({ createdAt: -1 }).limit(max + 1).lean(),
+    ]);
+    const p = cap(payments, max, (x) => x.fulfilledAt || x.updatedAt || x.createdAt);
+    const m = cap(messages, max, (x) => x.createdAt);
+    return { wallet, payments: p.docs, messages: m.docs, capped: [p.capped, m.capped].filter(Boolean).sort().at(-1) || null };
+  },
   async minutes(companyId) {
     const oid = toOid(companyId);
     if (!oid) return { wallet: null, payments: [], calls: [] };
@@ -102,6 +116,9 @@ export function createJournalHandlers(deps = {}) {
       const src = await loaders.minutes(companyId);
       const { rows, orphanDebitedCalls } = buildMinutesRows(src);
       built = rows; balance = src.wallet?.minutes ?? 0; extra = { orphanDebitedCalls }; capped = src.capped || null;
+    } else if (q.type === 'sms') {
+      const src = await loaders.sms(companyId);
+      built = buildSmsRows(src).rows; balance = src.wallet?.sms ?? 0; extra = {}; capped = src.capped || null;
     } else {
       const src = await loaders.tokens(companyId);
       const { rows, unattributedPlanGrant } = buildTokensRows(src);

@@ -1,4 +1,5 @@
 import { EU_COUNTRY_CODES } from './euCountries.js';
+import { gbMobileBundleCached } from './gbMobileBundle.js';
 import { INCLUDED_MINUTES_BY_TIER } from './callcenterTier.js';
 import { callingInfoOf, isPremiumRate, toStrictE164 } from './outboundDestinations.js';
 
@@ -7,7 +8,8 @@ import { callingInfoOf, isPremiumRate, toStrictE164 } from './outboundDestinatio
  *  - NOMAD (abonnement mensuel, prix Stripe inchangé) : 120 minutes incluses par mois (au lieu de 30), 20 000 jetons IA inchangés.
  *  - NOMAD Traveler : 9,99 (même chiffre en €, $, £), paiement UNIQUE, 30 minutes incluses, 21 jours depuis l'activation puis
  *    résiliation automatique (ligne arrêtée, numéro rendu au fournisseur, minutes restantes perdues). Numéro des États-Unis, du Canada
- *    (numéros locaux), du Royaume-Uni (mobiles +447 seulement, jamais +4470) ou de France (numéros géographiques).
+ *    (numéros locaux), du Royaume-Uni (numéros fixes de Londres +44 20 ; mobiles +447 seulement si le dossier « mobile » est
+ *    configuré, jamais +4470) ou de France (numéros géographiques).
  *  - Recharges de minutes : 30 minutes pour 5 (même chiffre en €, $, £, devise de l'abonnement du client) ; choix 60 / 150 / 300 min,
  *    ou toute quantité par tranche de 30 min. Aucun prix à la minute affiché.
  *  - Décompte : 1 minute d'appel entamée = 1 minute, appels passés et reçus (plus de coefficient international).
@@ -89,15 +91,30 @@ export const isNomadNumberCountry = (country) => NOMAD_ACTIVE_COUNTRIES.includes
 /** Pays « bientôt disponible » (affiché, jamais souscriptible). */
 export const isNomadSoonCountry = (country) => NOMAD_SOON_COUNTRIES.includes(iso(country));
 
+/** Numéro fixe (géographique) de Londres : +44 20 suivi de 8 chiffres, couvert par le dossier Twilio GB « local » approuvé. */
+export const isLondonGeographicNumber = (e164) => /^\+4420\d{8}$/.test(String(e164 || ''));
+const isUkMobile = (e164) => /^\+447[1-9]\d{8}$/.test(String(e164 || ''));
+
 /**
- * Numéro autorisé pour NOMAD Traveler : +1 des États-Unis ou du Canada (jamais les Caraïbes ni un numéro surtaxé),
- * mobile britannique +447 (jamais +4470, numéros personnels bloqués) ou numéro géographique français +33 1 à 5. Rend le pays ou null.
+ * Interrupteur UNIQUE des mobiles britanniques +447 dans NOMAD Traveler (décisions des 29/11/2026) : Twilio refuse leur achat sans
+ * dossier « United Kingdom: Mobile - Business » (21649). Les +447 sont proposables dès qu'un dossier GB mobile est connu :
+ * TWILIO_GB_MOBILE_BUNDLE_SID (prioritaire) ou dossier `twilio-approved` GB / mobile / business trouvé par l'API (gbMobileBundle.js,
+ * cache 1 h ; les chemins asynchrones de Traveler le rafraîchissent avant de lire cet interrupteur). Les fixes de Londres (+44 20)
+ * restent proposés dans tous les cas.
+ */
+export const gbMobileTravelerEnabled = (env = process.env) => Boolean(gbMobileBundleCached(env));
+
+/**
+ * Numéro autorisé pour NOMAD Traveler : +1 des États-Unis ou du Canada (jamais les Caraïbes ni un numéro surtaxé), fixe de Londres
+ * +44 20 (mobile britannique +447 seulement avec le dossier « mobile », jamais +4470) ou numéro géographique français +33 1 à 5.
+ * Rend le pays ou null.
  */
 export function travelerNumberCountry(raw) {
   const e164 = toStrictE164(raw);
   if (!e164 || isPremiumRate(e164)) return null;
-  if (e164.startsWith('+44')) return /^\+447[1-9]\d{8}$/.test(e164) ? 'GB' : null;
-  if (e164.startsWith('+33')) return /^\+33[1-5]\d{8}$/.test(e164) ? 'FR' : null;
+  if (e164.startsWith('+44')) return isLondonGeographicNumber(e164) || (gbMobileTravelerEnabled() && isUkMobile(e164)) ? 'GB' : null;
+  // France : géographiques +33 1 à 5 (sans SMS) et +33 9 (avec SMS, dossier « France: National - Business », 28/11/2026).
+  if (e164.startsWith('+33')) return /^\+33[1-59]\d{8}$/.test(e164) ? 'FR' : null;
   if (e164.startsWith('+1')) {
     const { countryIso } = callingInfoOf(e164);
     return countryIso === 'US' || countryIso === 'CA' ? countryIso : null;

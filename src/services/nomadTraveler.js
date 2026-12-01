@@ -1,12 +1,14 @@
 import mongoose from 'mongoose';
 import {
   TRAVELER_DAYS, TRAVELER_DURATION_MS, TRAVELER_INCLUDED_TOKENS, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_TIER,
-  offerCurrency, travelerNumberCountry, travelerPriceFor, travelerVisaRequired,
+  gbMobileTravelerEnabled, isLondonGeographicNumber, offerCurrency, travelerNumberCountry, travelerPriceFor, travelerVisaRequired,
 } from './nomadOffers.js';
 import { callcenterTierFromMetadata } from './callcenterTier.js';
+import { resolveGbMobileBundle } from './gbMobileBundle.js';
 
 /**
- * NOMAD Traveler (décisions du fondateur du 26/11/2026) : numéro temporaire des États-Unis, du Canada, du Royaume-Uni (mobiles +447)
+ * NOMAD Traveler (décisions du fondateur du 26/11/2026) : numéro temporaire des États-Unis, du Canada, du Royaume-Uni (fixes de Londres
+ * +44 20 depuis le 29/11 ; mobiles +447 seulement avec le dossier Twilio « mobile »)
  * ou de France, 9,99 (€/$/£) en paiement UNIQUE Stripe, 30 minutes incluses, 21 jours depuis l'activation puis résiliation automatique.
  *
  * Réutilise les mécanismes de NOMAD sans abonnement Stripe :
@@ -61,6 +63,8 @@ export function tripDatesProblem({ departAt, returnAt }, now = Date.now()) {
 
 const defaultDeps = () => ({
   now: () => Date.now(),
+  /** Dossier GB mobile (variable ou dossier approuvé lu chez Twilio, cache 1 h) : rafraîchit l'interrupteur des +447. */
+  resolveGbMobile: () => resolveGbMobileBundle(),
   verifiedIdentity: async (companyId) => (await (await import('./identity/service.js')).identityService()).verifiedCountriesFor(companyId),
   documentOf: async (companyId) => (await import('../models/TravelerDocument.js')).TravelerDocument.findOne({ companyId: String(companyId) }).lean(),
   liveSubscriptions: async (companyId) => {
@@ -123,6 +127,7 @@ export async function travelerPaymentGate(companyId, { chosenNumber }, deps = {}
   const d = withDeps(deps);
   const refuse = (status, code, extra = {}) => ({ ok: false, status, body: { error: code, code, ...extra } });
   const phoneNumber = String(chosenNumber?.phoneNumber ?? chosenNumber ?? '').replace(/[\s.()-]/g, '');
+  if (phoneNumber.startsWith('+447')) await Promise.resolve(d.resolveGbMobile()).catch(() => null);
   const country = travelerNumberCountry(phoneNumber);
   if (!country) return refuse(400, 'TRAVELER_NUMBER_NOT_ALLOWED', { countries: [...TRAVELER_NUMBER_COUNTRIES] });
   const subs = await d.liveSubscriptions(companyId).catch(() => null);
@@ -156,17 +161,35 @@ export async function ensureTravelerPlan() {
   );
 }
 
-/** Numéros proposés pour un pays Traveler : US/CA locaux, mobiles britanniques +447 (jamais +4470), France géographique (+33 1 à 5). */
+/**
+ * Numéros proposés pour un pays Traveler : US/CA locaux, Royaume-Uni fixes de Londres +44 20 (catalogue « local » GB de Twilio,
+ * `contains: "+4420"`, dossier GB « local » approuvé joint à l'achat ; sans SMS) et mobiles +447 seulement si le dossier « mobile »
+ * est connu (variable ou dossier approuvé trouvé chez Twilio : gbMobileTravelerEnabled, jamais +4470), France géographique (+33 1 à 5) et +339.
+ */
 export async function searchTravelerNumbers(countryRaw, { limit = 30, service, locality = '' } = {}) {
   const cc = String(countryRaw || '').trim().toUpperCase() === 'UK' ? 'GB' : String(countryRaw || '').trim().toUpperCase();
   if (!TRAVELER_NUMBER_COUNTRIES.includes(cc)) throw new TravelerError(400, 'TRAVELER_COUNTRY_NOT_ALLOWED', undefined, { countries: [...TRAVELER_NUMBER_COUNTRIES] });
   const svc = service || (await import('./phoneNumberService.js')).phoneNumberService;
   const size = Math.min(Math.max(Number(limit) || 30, 10), 50);
   let rows = [];
-  // Ville cherchée (même champ « Ville » que NOMAD) : États-Unis et Canada seulement (les mobiles britanniques n'ont pas de ville).
+  // Ville cherchée (même champ « Ville » que NOMAD) : États-Unis et Canada seulement (Royaume-Uni : Londres uniquement).
   const city = String(locality || '').trim().slice(0, 60);
   if (cc === 'GB') {
-    rows = await svc.twilioClient.availablePhoneNumbers('GB').mobile.list({ voiceEnabled: true, pageSize: 50, limit: 50 });
+    await resolveGbMobileBundle({ twilioClient: svc.twilioClient }).catch(() => null);
+    rows = await svc.twilioClient.availablePhoneNumbers('GB').local.list({ voiceEnabled: true, contains: '+4420', pageSize: 50, limit: 50 });
+    if (gbMobileTravelerEnabled()) {
+      try {
+        const mobiles = ((await svc.twilioClient.availablePhoneNumbers('GB').mobile.list({ voiceEnabled: true, pageSize: 50, limit: 50 })) || [])
+          .filter((n) => travelerNumberCountry(n.phoneNumber) === 'GB');
+        // Fixes de Londres et mobiles ALTERNÉS : la page (30 par défaut) montre les deux, jamais seulement les 30 premiers fixes.
+        const fixed = (rows || []).filter((n) => travelerNumberCountry(n.phoneNumber) === 'GB');
+        rows = [];
+        for (let i = 0; i < Math.max(fixed.length, mobiles.length); i += 1) {
+          if (fixed[i]) rows.push(fixed[i]);
+          if (mobiles[i]) rows.push(mobiles[i]);
+        }
+      } catch (e) { console.warn(`${TAG} mobiles +447 indisponibles :`, e?.message || e); }
+    }
   } else if (cc === 'FR') {
     rows = await svc.searchTwilioNumbers({ countryCode: 'FR', limit: 50 });
   } else {
@@ -175,25 +198,41 @@ export async function searchTravelerNumbers(countryRaw, { limit = 30, service, l
   return (rows || [])
     .filter((n) => travelerNumberCountry(n.phoneNumber) === cc)
     .slice(0, size)
-    .map((n) => ({ phoneNumber: n.phoneNumber, country: cc, locality: n.locality || null, region: n.region || null, type: cc === 'GB' ? 'mobile' : 'local' }));
+    // Capacité SMS lue chez Twilio (« SMS offerts » / « Sans SMS », 28/11/2026) ; France : +339 avec SMS en plus des géographiques.
+    // Fixes de Londres : jamais de SMS (sms:false, quoi que dise le catalogue).
+    .map((n) => {
+      const londonFixed = cc === 'GB' && isLondonGeographicNumber(n.phoneNumber);
+      return {
+        phoneNumber: n.phoneNumber,
+        country: cc,
+        locality: n.locality || null,
+        region: n.region || null,
+        type: cc === 'GB' && !londonFixed ? 'mobile' : 'local',
+        sms: londonFixed ? false : Boolean(n.sms ?? n.capabilities?.sms ?? n.capabilities?.SMS),
+      };
+    });
 }
 
 /** Le numéro est-il encore proposé à la vente (ou libre dans le stock HARX) ? Lecture impossible : `unknown`. */
 export async function travelerNumberAvailable(phoneNumber, { service } = {}) {
+  const svc = service || (await import('./phoneNumberService.js')).phoneNumberService;
+  if (String(phoneNumber || '').startsWith('+447')) await resolveGbMobileBundle({ twilioClient: svc.twilioClient }).catch(() => null);
   const country = travelerNumberCountry(phoneNumber);
   if (!country) return { available: false };
-  const svc = service || (await import('./phoneNumberService.js')).phoneNumberService;
   try {
     const inv = await svc.findClaimableInventoryNumber(phoneNumber);
     if (inv?.owned) return { available: Boolean(inv.claimable), inventory: true };
   } catch { /* stock illisible : on regarde le catalogue */ }
   try {
     const contains = phoneNumber.replace(/\D/g, '').slice(-9);
-    const type = country === 'GB' ? 'mobile' : 'local';
+    // Fixe de Londres (+44 20) : catalogue « local » ; mobile +447 (dossier « mobile » configuré) : catalogue des mobiles.
+    const types = country === 'GB' && !isLondonGeographicNumber(phoneNumber) ? ['mobile'] : ['local'];
     const peers = country === 'US' || country === 'CA' ? ['US', 'CA'] : [country];
     for (const cc of peers) {
-      const list = await svc.twilioClient.availablePhoneNumbers(cc)[type].list({ contains, limit: 50 });
-      if ((list || []).some((n) => n.phoneNumber === phoneNumber)) return { available: true };
+      for (const type of types) {
+        const list = await svc.twilioClient.availablePhoneNumbers(cc)[type].list({ contains, limit: 50 });
+        if ((list || []).some((n) => n.phoneNumber === phoneNumber)) return { available: true };
+      }
     }
     return { available: false };
   } catch {
@@ -242,6 +281,7 @@ export async function fulfillTravelerPurchase(payment, deps = {}) {
 /** Achat du numéro choisi, une seule fois (réservation atomique sur le paiement), par la route d'achat Twilio de NOMAD (achat interne). */
 export async function purchaseTravelerNumber(payment, deps = {}) {
   const phoneNumber = String(payment.meta?.chosenNumber?.phoneNumber || '');
+  if (phoneNumber.startsWith('+447')) await Promise.resolve((deps.resolveGbMobile || (() => resolveGbMobileBundle()))()).catch(() => null);
   if (!travelerNumberCountry(phoneNumber)) return { status: 'failed', code: 'TRAVELER_NUMBER_NOT_ALLOWED' };
   const { default: CompanyPayment } = await import('../models/CompanyPayment.js');
   const claimed = await CompanyPayment.findOneAndUpdate(
