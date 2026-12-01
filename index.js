@@ -109,6 +109,12 @@ mongoose.connect(config.mongodbUri, {
       .then(([{ setupSmsWebhooks }, { phoneNumberService }, { PhoneNumber }, { configuredTrialNumbers }]) => setupSmsWebhooks({ PhoneNumber, twilioClient: phoneNumberService.twilioClient, trialNumbers: configuredTrialNumbers() }))
       .catch((e) => console.error('[sms-setup] :', e?.message || e));
   }
+  // Diagnostic voix en lecture seule (alertes Twilio 48 h, appels vers les identités client) : avec LOG_TWILIO_VOICE_ALERTS=1 seulement.
+  if (String(process.env.LOG_TWILIO_VOICE_ALERTS || '').trim() === '1') {
+    Promise.all([import('./src/services/twilioVoiceAlertsReport.js'), import('./src/services/phoneNumberService.js')])
+      .then(([{ logTwilioVoiceAlerts }, { phoneNumberService }]) => logTwilioVoiceAlerts({ twilioClient: phoneNumberService.twilioClient }))
+      .catch((e) => console.error('[twilio-voix] :', e?.message || e));
+  }
   // Diagnostic SMS en lecture seule (A2P 10DLC, services de messagerie, numéros) : avec LOG_TWILIO_SMS=1 seulement.
   if (String(process.env.LOG_TWILIO_SMS || '').trim() === '1') {
     Promise.all([import('./src/services/twilioSmsReport.js'), import('./src/services/phoneNumberService.js')])
