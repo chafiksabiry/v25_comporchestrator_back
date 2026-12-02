@@ -66,7 +66,7 @@ function fakeStripe() {
   return st;
 }
 
-function setup({ env = ENV_ON, now = T0, identities = {}, former = new Set(), referrers = {}, gates = {} } = {}) {
+function setup({ env = ENV_ON, now = T0, identities = {}, unpaid = new Set(), referrers = {}, gates = {} } = {}) {
   const store = createMemoryStore();
   const stripe = fakeStripe();
   const clock = { now };
@@ -78,7 +78,7 @@ function setup({ env = ENV_ON, now = T0, identities = {}, former = new Set(), re
     paymentGate: async () => gates.payment || { ok: true },
     normalizeChosen: (c) => (c?.phoneNumber ? { phoneNumber: c.phoneNumber, country: cfg.normCountry(c.country) } : null),
     identityOf: async (companyId) => ({ key: identities[companyId] || `doc:${companyId}` }),
-    wasNomadSubscriber: async ({ companyId }) => former.has(companyId),
+    hasUnpaidNomad: async ({ companyId, identityKey }) => unpaid.has(companyId) || unpaid.has(identityKey),
     resolvePlan: async () => ({ priceId: 'price_nomad', amounts: { eur: 1999, usd: 1999, gbp: 1999, cad: 2999 }, baseCurrency: 'eur' }),
     currencyFor: (country) => ({ US: 'usd', GB: 'gbp', CA: 'cad' }[country] || 'eur'),
     account: async (userId) => ({ email: `${userId}@test`, fullName: `Prenom${userId} Nom` }),
@@ -215,13 +215,34 @@ test('plafond atomique : 40 activations simultanées sur NOMADFB -> exactement 2
   assert.equal((await svc.checkCode('NOMADFB')).reason, 'full');
 });
 
-test('une fois par personne vérifiée (deux sociétés, même document) et jamais pour un ancien abonné NOMAD', async () => {
-  const { svc, ready } = setup({ identities: { c1: 'doc:SAME', c2: 'doc:SAME' }, former: new Set(['c3']) });
+test('une fois par personne vérifiée (deux sociétés, même document) : ALREADY_USED seulement si un mois offert a déjà été obtenu', async () => {
+  const { svc, ready } = setup({ identities: { c1: 'doc:SAME', c2: 'doc:SAME' } });
   await ready;
   await svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
   await expectCode(svc.activate({ req: {}, access: access(2), body: { code: 'NOMADFB', chosenNumber: FR(2) } }), 'LAUNCH_CODE_ALREADY_USED', 409);
   await expectCode(svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } }), 'LAUNCH_CODE_ALREADY_USED', 409);
-  await expectCode(svc.activate({ req: {}, access: access(3), body: { code: 'NOMADFB', chosenNumber: FR(3) } }), 'LAUNCH_CODE_ALREADY_USED', 409);
+  assert.equal(cfg.errorBody('LAUNCH_CODE_ALREADY_USED').message, 'Vous avez déjà bénéficié du mois offert.');
+  assert.equal(cfg.errorBody('LAUNCH_CODE_ALREADY_USED').messages.en, 'You’ve already had your free month.');
+});
+
+test('décision du 02/12 : ancien abonné NOMAD à jour → éligible ; impayé (société ou même identité) → LAUNCH_UNPAID_BALANCE', async () => {
+  // c3 : ancien abonné (abonnement terminé, payé) : plus aucune exclusion.
+  const ok = setup();
+  await ok.ready;
+  const me3 = await ok.svc.me({ companyId: 'c3', userId: 'u3', req: {} });
+  assert.equal(me3.eligible, true); assert.equal(me3.ineligibleReason, null);
+  assert.equal((await ok.svc.activate({ req: {}, access: access(3), body: { code: 'NOMADFB', chosenNumber: FR(3) } })).activated, true);
+  // Impayé sur une autre société avec le même document : refus distinct, rien de pris.
+  const bad = setup({ identities: { c4: 'doc:DEBT' }, unpaid: new Set(['doc:DEBT']) });
+  await bad.ready;
+  const me4 = await bad.svc.me({ companyId: 'c4', userId: 'u4', req: {} });
+  assert.equal(me4.eligible, false); assert.equal(me4.ineligibleReason, 'UNPAID');
+  await expectCode(bad.svc.activate({ req: {}, access: access(4), body: { code: 'NOMADFB', chosenNumber: FR(4) } }), 'LAUNCH_UNPAID_BALANCE', 409);
+  assert.equal(bad.store.pools.get('fr_facebook').used, 0);
+  assert.equal(bad.stripe.calls.subs.length, 0);
+  const body = cfg.errorBody('LAUNCH_UNPAID_BALANCE');
+  assert.equal(body.message, 'Un paiement HARX Nomad est en attente : régularisez-le pour profiter de l’offre.');
+  assert.equal(body.messages.en, 'A HARX Nomad payment is outstanding: settle it to use this offer.');
 });
 
 test('échec Stripe : place rendue, aucune activation enregistrée, réessai possible', async () => {
@@ -515,8 +536,8 @@ test('routes : vérification limitée à 10 essais / heure / IP, admin protégé
 
 test('erreurs T19 : corps FR/EN', () => {
   const b = cfg.errorBody('LAUNCH_CODE_ALREADY_USED');
-  assert.equal(b.message, 'Vous avez déjà profité d’un mois offert.');
-  assert.equal(b.messages.en, 'You’ve already used a free month.');
+  assert.equal(b.message, 'Vous avez déjà bénéficié du mois offert.');
+  assert.equal(b.messages.en, 'You’ve already had your free month.');
   assert.equal(cfg.errorBody('LAUNCH_OFFER_CLOSED').messages.fr, 'L’opération « 1 mois offert » est terminée.');
   assert.ok(new LaunchError('X', 400) instanceof Error);
 });
@@ -537,4 +558,74 @@ test('cycle de vie NOMAD : la résiliation Twilio attend 30 jours APRÈS la rés
   assert.equal(waiting.waiting, 1); assert.equal(released.length, 0);
   const done = await releaseUnclaimedNomadNumbers({ now, releaseEnabled: true, deps: deps(null) });
   assert.equal(done.released, 1); assert.deepEqual(released, ['PN1']);
+});
+
+// ---- Code saisi à l'inscription, avant la création de la société (recette 02/12/2026 : PUT /saved-code -> 403) ---------------------
+test('code saisi à l\'inscription sans société : enregistré pour l\'utilisateur, retrouvé par /me et /activate une fois la société créée', async () => {
+  const t = setup();
+  await t.ready;
+  // Annuaire simulé (service d'inscription) : u1 sans société au moment de l'inscription, puis titulaire de c1.
+  const people = {
+    u1: { userId: 'u1', companyId: null, companyIds: [], role: 'owner', isOwner: false },
+    m1: { userId: 'm1', companyId: 'c9', companyIds: ['c9'], role: 'member', isOwner: false },
+    a1: { userId: 'a1', companyId: null, companyIds: [], role: 'agent', isOwner: false },
+  };
+  const router = createLaunchOfferRoutes({
+    service: t.svc,
+    auth: (req, res, next) => {
+      const id = String(req.headers.authorization || '').replace('Bearer ', '');
+      if (!id) return res.status(401).json({ code: 'AUTH_REQUIRED' });
+      req.user = { userId: id };
+      return next();
+    },
+    accessOf: async (req) => people[req.user.userId],
+  });
+  const { base, close } = await serve(router);
+  const call = (who, method, path, body) => fetch(`${base}${path}`, {
+    method, headers: { authorization: `Bearer ${who}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
+  });
+  try {
+    const saved = await call('u1', 'PUT', '/saved-code', { code: 'nomadfb' });
+    assert.equal(saved.status, 200, 'inscription : la société n\'existe pas encore, le code doit être gardé');
+    assert.equal((await saved.json()).savedCode, 'NOMADFB');
+    // Les autres routes gardent la garde titulaire + société.
+    assert.equal((await call('u1', 'GET', '/me')).status, 403);
+    assert.equal((await call('u1', 'POST', '/activate', { chosenNumber: FR(1) })).status, 403);
+    // Membre d'une société et agent : toujours refusés.
+    assert.equal((await call('m1', 'PUT', '/saved-code', { code: 'NOMADFB' })).status, 403);
+    assert.equal((await call('a1', 'PUT', '/saved-code', { code: 'NOMADFB' })).status, 403);
+    assert.equal((await fetch(`${base}/saved-code`, { method: 'PUT' })).status, 401);
+
+    // Mise en route : la société existe, u1 en est le titulaire.
+    people.u1 = { userId: 'u1', companyId: 'c1', companyIds: ['c1'], role: 'owner', isOwner: true };
+    const me = await (await call('u1', 'GET', '/me')).json();
+    assert.equal(me.savedCode, 'NOMADFB');
+    assert.equal(me.savedCodeCheck.country, 'FR');
+
+    // Correction du code (NOMADUS -> NOMADFB) : la valeur de la société l'emporte, puis l'effacement efface tout.
+    assert.equal((await call('u1', 'PUT', '/saved-code', { code: 'NOMADUS' })).status, 200);
+    assert.equal((await (await call('u1', 'GET', '/me')).json()).savedCode, 'NOMADUS');
+    assert.equal((await call('u1', 'PUT', '/saved-code', { code: null })).status, 200);
+    assert.equal((await (await call('u1', 'GET', '/me')).json()).savedCode, null, 'effacer le code efface aussi celui de l\'inscription');
+    assert.equal((await call('u1', 'PUT', '/saved-code', { code: 'NOMADFB' })).status, 200);
+
+    const act = await call('u1', 'POST', '/activate', { chosenNumber: FR(1) });
+    assert.equal(act.status, 201);
+    assert.equal((await act.json()).code, 'NOMADFB');
+    assert.equal((await (await call('u1', 'GET', '/me')).json()).savedCode, null, 'code enregistré effacé après activation');
+  } finally { await close(); }
+});
+
+test('service : code enregistré par utilisateur (sans société) utilisé par activate quand la société existe', async () => {
+  const { svc, store, ready } = setup();
+  await ready;
+  const out = await svc.saveCode({ companyId: null, userId: 'u1', code: 'nomadfb' });
+  assert.equal(out.savedCode, 'NOMADFB');
+  assert.equal(await store.getSavedCode('c1', 'u1'), 'NOMADFB');
+  assert.equal(await store.getSavedCode('c1', 'u2'), null, 'jamais le code d\'un autre utilisateur');
+  assert.equal((await svc.me({ companyId: 'c1', userId: 'u1', req: {} })).savedCode, 'NOMADFB');
+  const act = await svc.activate({ req: {}, access: access(1), body: { chosenNumber: FR(1) } });
+  assert.equal(act.code, 'NOMADFB');
+  assert.equal(await store.getSavedCode('c1', 'u1'), null);
+  await expectCode(svc.saveCode({ companyId: null, userId: 'u1', code: 'NOMADZZZ' }), 'LAUNCH_CODE_UNKNOWN', 404);
 });

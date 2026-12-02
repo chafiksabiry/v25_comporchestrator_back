@@ -127,6 +127,8 @@ const ALLOWED = {
   'index.js': ['identity-recover-timer'],
   // NOMAD Traveler (26/11/2026) : identité vérifiée exigée pour un NOUVEL achat (pièces de voyage, paiement unique, nouveau numéro).
   'src/services/nomadTraveler.js': ['verifiedIdentity'],
+  // Opération « 1 mois offert » (01/12/2026) : l'activation crée un NOUVEL abonnement et achète un NOUVEAU numéro, avec les mêmes gardes que checkout/init.
+  'src/services/launchOffer/index.js': ['defaultLaunchDeps'],
   'src/services/numberCountry.js': ['defaultVerifiedCountries', 'defaultHasIdentityRecord', 'soloIdentityGate', 'nomadPurchaseIdentityGate', 'checkNumberCountry', 'isSoloProfileStrict'],
 };
 const SKIP = (rel) => rel.startsWith('src/tests/') || rel.startsWith('src/services/identity/') || rel.startsWith('src/models/Identity') || rel === 'src/routes/identityVerification.js';

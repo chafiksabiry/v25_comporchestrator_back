@@ -54,6 +54,7 @@ export const ERR = Object.freeze({
   EXPIRED: 'LAUNCH_CODE_EXPIRED',
   COUNTRY: 'LAUNCH_CODE_COUNTRY',
   ALREADY_USED: 'LAUNCH_CODE_ALREADY_USED',
+  UNPAID: 'LAUNCH_UNPAID_BALANCE',
   CLOSED: 'LAUNCH_OFFER_CLOSED',
 });
 
@@ -63,10 +64,12 @@ export const MESSAGES = Object.freeze({
   [ERR.FULL]: { fr: 'Toutes les places de ce code sont prises.', en: 'All spots for this code are taken.' },
   [ERR.EXPIRED]: { fr: 'Ce code a expiré.', en: 'This code has expired.' },
   [ERR.COUNTRY]: { fr: 'Ce code n’est pas valable pour ce pays.', en: 'This code isn’t valid for this country.' },
-  [ERR.ALREADY_USED]: { fr: 'Vous avez déjà profité d’un mois offert.', en: 'You’ve already used a free month.' },
+  // Décision du fondateur (02/12) : seulement si un mois offert a réellement déjà été obtenu par cette identité ou cette société.
+  [ERR.ALREADY_USED]: { fr: 'Vous avez déjà bénéficié du mois offert.', en: 'You’ve already had your free month.' },
+  [ERR.UNPAID]: { fr: 'Un paiement HARX Nomad est en attente : régularisez-le pour profiter de l’offre.', en: 'A HARX Nomad payment is outstanding: settle it to use this offer.' },
   [ERR.CLOSED]: { fr: 'L’opération « 1 mois offert » est terminée.', en: 'The free month offer has ended.' },
 });
-export const STATUS_OF = Object.freeze({ [ERR.UNKNOWN]: 404, [ERR.FULL]: 409, [ERR.EXPIRED]: 410, [ERR.COUNTRY]: 409, [ERR.ALREADY_USED]: 409, [ERR.CLOSED]: 410 });
+export const STATUS_OF = Object.freeze({ [ERR.UNKNOWN]: 404, [ERR.FULL]: 409, [ERR.EXPIRED]: 410, [ERR.COUNTRY]: 409, [ERR.ALREADY_USED]: 409, [ERR.UNPAID]: 409, [ERR.CLOSED]: 410 });
 export const REASON_OF = Object.freeze({ [ERR.UNKNOWN]: 'unknown', [ERR.FULL]: 'full', [ERR.EXPIRED]: 'expired', [ERR.CLOSED]: 'closed' });
 
 export function errorBody(code, extra = {}) {

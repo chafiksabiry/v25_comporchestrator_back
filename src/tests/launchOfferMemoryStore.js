@@ -1,4 +1,5 @@
 import { CHANNEL_CODES, LAUNCH_POOLS, REMINDER_BEFORE_MS } from '../services/launchOffer/config.js';
+import { savedKeys } from '../services/launchOffer/store.js';
 
 /**
  * Double en mémoire du store « 1 mois offert » (même contrat que services/launchOffer/store.js). Chaque méthode conditionnelle
@@ -66,8 +67,17 @@ export function createMemoryStore() {
     async findCredit(filter) { return copy([...credits.values()].find((c) => match(c, filter))); },
     async updateCredit(id, set, cond = {}) { await tick(); const c = credits.get(id); if (!c || !match(c, cond)) return false; Object.assign(c, copy(set)); return true; },
     async listCredits(filter = {}) { return [...credits.values()].filter((c) => match(c, filter)).map(copy); },
-    async getSavedCode(companyId) { return saved.get(String(companyId)) || null; },
-    async setSavedCode(companyId, _userId, code) { if (code) saved.set(String(companyId), code); else saved.delete(String(companyId)); },
+    async getSavedCode(companyId, userId = null) {
+      for (const k of savedKeys(companyId, userId)) if (saved.get(k)) return saved.get(k);
+      return null;
+    },
+    async setSavedCode(companyId, userId, code) {
+      const keys = savedKeys(companyId, userId);
+      if (!code) { keys.forEach((k) => saved.delete(k)); return; }
+      if (!keys.length) return;
+      saved.set(keys[0], code);
+      keys.slice(1).forEach((k) => saved.delete(k));
+    },
     async addReserve({ phoneNumber, until, identityKey, companyId }) {
       const r = reserves.get(phoneNumber) || { phoneNumber, until: new Date(0), identityKeys: [], companyId };
       r.until = new Date(Math.max(new Date(r.until).getTime(), new Date(until).getTime()));

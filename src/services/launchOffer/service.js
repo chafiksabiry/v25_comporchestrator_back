@@ -94,7 +94,12 @@ export function createLaunchOfferService(deps) {
     return publicCheck(await inspectCode(raw));
   }
 
+  /**
+   * PUT /saved-code. `companyId` null = inscription web, la société n'existe pas encore : le code est gardé pour l'utilisateur
+   * (`userId`) et retrouvé par me() / activate() quand il est titulaire de sa société. Ne prend aucune place.
+   */
   async function saveCode({ companyId, userId, code: raw }) {
+    if (!companyId && !userId) throw new LaunchError('forbidden', 403);
     if (raw == null || String(raw).trim() === '') {
       await store.setSavedCode(companyId, userId, null);
       return { savedCode: null };
@@ -105,12 +110,16 @@ export function createLaunchOfferService(deps) {
     return { savedCode: inspected.code, check: publicCheck(inspected) };
   }
 
-  /** Personne vérifiée déjà servie, ou ancien abonné NOMAD (cette société ou une autre avec la même identité). */
+  /**
+   * Mois offert RÉELLEMENT déjà obtenu par cette personne vérifiée ou cette société. Décision du fondateur (02/12/2026) : un ancien
+   * abonné NOMAD à jour de ses paiements peut en profiter ; seul un impayé l'empêche (voir hasUnpaid).
+   */
   async function alreadyServed({ companyId, identityKey }) {
-    if (await store.findRedemption({ identityKey })) return true;
-    if (await store.findRedemption({ companyId: String(companyId) })) return true;
-    return Boolean(await deps.wasNomadSubscriber({ companyId, identityKey }));
+    if (identityKey && (await store.findRedemption({ identityKey }))) return true;
+    return Boolean(await store.findRedemption({ companyId: String(companyId) }));
   }
+  /** Impayé NOMAD (abonnement `past_due` / `unpaid`) de cette société ou d'une autre société vérifiée avec le même document. */
+  const hasUnpaid = async ({ companyId, identityKey }) => Boolean(await deps.hasUnpaidNomad({ companyId, identityKey }));
 
   /**
    * POST /activate. `req` sert aux gardes NOMAD existantes (jeton) ; `access` = titulaire contrôlé par la route.
@@ -120,7 +129,7 @@ export function createLaunchOfferService(deps) {
     const companyId = String(access.companyId);
     const userId = String(access.userId);
     if (!isOpen()) throw refuse(ERR.CLOSED);
-    const raw = body.code != null && String(body.code).trim() !== '' ? body.code : await store.getSavedCode(companyId);
+    const raw = body.code != null && String(body.code).trim() !== '' ? body.code : await store.getSavedCode(companyId, userId);
     const inspected = await inspectCode(raw);
     if (inspected.error) throw refuse(inspected.error);
     const codeDoc = inspected.doc;
@@ -149,6 +158,7 @@ export function createLaunchOfferService(deps) {
     if (!identity?.key) throw new PassThrough(403, { error: 'Identity not verified', code: 'IDENTITY_NOT_VERIFIED' });
     const identityKey = identity.key;
     if (await alreadyServed({ companyId, identityKey })) throw refuse(ERR.ALREADY_USED);
+    if (await hasUnpaid({ companyId, identityKey })) throw refuse(ERR.UNPAID);
     // Numéro gardé en réserve après un mois offert arrêté : jamais redonné à la même personne vérifiée.
     const reserve = await store.findReserve(chosen.phoneNumber);
     if (reserve && (new Date(reserve.until).getTime() > now() || (reserve.identityKeys || []).includes(identityKey))) {
@@ -319,7 +329,7 @@ export function createLaunchOfferService(deps) {
 
   async function me({ companyId, userId, req }) {
     const redemption = await store.findRedemption({ companyId: String(companyId) });
-    const savedCode = await store.getSavedCode(companyId);
+    const savedCode = await store.getSavedCode(companyId, userId);
     let eligible = true; let ineligibleReason = null;
     if (redemption && redemption.status !== 'activating') { eligible = false; ineligibleReason = 'ALREADY_USED'; }
     else if (!isOpen()) { eligible = false; ineligibleReason = 'CLOSED'; }
@@ -329,6 +339,7 @@ export function createLaunchOfferService(deps) {
       else {
         const identity = await deps.identityOf(companyId).catch(() => null);
         if (identity?.key && (await alreadyServed({ companyId, identityKey: identity.key }))) { eligible = false; ineligibleReason = 'ALREADY_USED'; }
+        else if (await hasUnpaid({ companyId, identityKey: identity?.key || null }).catch(() => false)) { eligible = false; ineligibleReason = 'UNPAID'; }
       }
     }
     return {
