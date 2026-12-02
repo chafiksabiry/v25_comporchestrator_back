@@ -94,7 +94,12 @@ export function createLaunchOfferService(deps) {
     return publicCheck(await inspectCode(raw));
   }
 
+  /**
+   * PUT /saved-code. `companyId` null = inscription web, la société n'existe pas encore : le code est gardé pour l'utilisateur
+   * (`userId`) et retrouvé par me() / activate() quand il est titulaire de sa société. Ne prend aucune place.
+   */
   async function saveCode({ companyId, userId, code: raw }) {
+    if (!companyId && !userId) throw new LaunchError('forbidden', 403);
     if (raw == null || String(raw).trim() === '') {
       await store.setSavedCode(companyId, userId, null);
       return { savedCode: null };
@@ -120,7 +125,7 @@ export function createLaunchOfferService(deps) {
     const companyId = String(access.companyId);
     const userId = String(access.userId);
     if (!isOpen()) throw refuse(ERR.CLOSED);
-    const raw = body.code != null && String(body.code).trim() !== '' ? body.code : await store.getSavedCode(companyId);
+    const raw = body.code != null && String(body.code).trim() !== '' ? body.code : await store.getSavedCode(companyId, userId);
     const inspected = await inspectCode(raw);
     if (inspected.error) throw refuse(inspected.error);
     const codeDoc = inspected.doc;
@@ -319,7 +324,7 @@ export function createLaunchOfferService(deps) {
 
   async function me({ companyId, userId, req }) {
     const redemption = await store.findRedemption({ companyId: String(companyId) });
-    const savedCode = await store.getSavedCode(companyId);
+    const savedCode = await store.getSavedCode(companyId, userId);
     let eligible = true; let ineligibleReason = null;
     if (redemption && redemption.status !== 'activating') { eligible = false; ineligibleReason = 'ALREADY_USED'; }
     else if (!isOpen()) { eligible = false; ineligibleReason = 'CLOSED'; }

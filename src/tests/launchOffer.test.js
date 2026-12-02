@@ -538,3 +538,73 @@ test('cycle de vie NOMAD : la résiliation Twilio attend 30 jours APRÈS la rés
   const done = await releaseUnclaimedNomadNumbers({ now, releaseEnabled: true, deps: deps(null) });
   assert.equal(done.released, 1); assert.deepEqual(released, ['PN1']);
 });
+
+// ---- Code saisi à l'inscription, avant la création de la société (recette 02/12/2026 : PUT /saved-code -> 403) ---------------------
+test('code saisi à l\'inscription sans société : enregistré pour l\'utilisateur, retrouvé par /me et /activate une fois la société créée', async () => {
+  const t = setup();
+  await t.ready;
+  // Annuaire simulé (service d'inscription) : u1 sans société au moment de l'inscription, puis titulaire de c1.
+  const people = {
+    u1: { userId: 'u1', companyId: null, companyIds: [], role: 'owner', isOwner: false },
+    m1: { userId: 'm1', companyId: 'c9', companyIds: ['c9'], role: 'member', isOwner: false },
+    a1: { userId: 'a1', companyId: null, companyIds: [], role: 'agent', isOwner: false },
+  };
+  const router = createLaunchOfferRoutes({
+    service: t.svc,
+    auth: (req, res, next) => {
+      const id = String(req.headers.authorization || '').replace('Bearer ', '');
+      if (!id) return res.status(401).json({ code: 'AUTH_REQUIRED' });
+      req.user = { userId: id };
+      return next();
+    },
+    accessOf: async (req) => people[req.user.userId],
+  });
+  const { base, close } = await serve(router);
+  const call = (who, method, path, body) => fetch(`${base}${path}`, {
+    method, headers: { authorization: `Bearer ${who}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
+  });
+  try {
+    const saved = await call('u1', 'PUT', '/saved-code', { code: 'nomadfb' });
+    assert.equal(saved.status, 200, 'inscription : la société n\'existe pas encore, le code doit être gardé');
+    assert.equal((await saved.json()).savedCode, 'NOMADFB');
+    // Les autres routes gardent la garde titulaire + société.
+    assert.equal((await call('u1', 'GET', '/me')).status, 403);
+    assert.equal((await call('u1', 'POST', '/activate', { chosenNumber: FR(1) })).status, 403);
+    // Membre d'une société et agent : toujours refusés.
+    assert.equal((await call('m1', 'PUT', '/saved-code', { code: 'NOMADFB' })).status, 403);
+    assert.equal((await call('a1', 'PUT', '/saved-code', { code: 'NOMADFB' })).status, 403);
+    assert.equal((await fetch(`${base}/saved-code`, { method: 'PUT' })).status, 401);
+
+    // Mise en route : la société existe, u1 en est le titulaire.
+    people.u1 = { userId: 'u1', companyId: 'c1', companyIds: ['c1'], role: 'owner', isOwner: true };
+    const me = await (await call('u1', 'GET', '/me')).json();
+    assert.equal(me.savedCode, 'NOMADFB');
+    assert.equal(me.savedCodeCheck.country, 'FR');
+
+    // Correction du code (NOMADUS -> NOMADFB) : la valeur de la société l'emporte, puis l'effacement efface tout.
+    assert.equal((await call('u1', 'PUT', '/saved-code', { code: 'NOMADUS' })).status, 200);
+    assert.equal((await (await call('u1', 'GET', '/me')).json()).savedCode, 'NOMADUS');
+    assert.equal((await call('u1', 'PUT', '/saved-code', { code: null })).status, 200);
+    assert.equal((await (await call('u1', 'GET', '/me')).json()).savedCode, null, 'effacer le code efface aussi celui de l\'inscription');
+    assert.equal((await call('u1', 'PUT', '/saved-code', { code: 'NOMADFB' })).status, 200);
+
+    const act = await call('u1', 'POST', '/activate', { chosenNumber: FR(1) });
+    assert.equal(act.status, 201);
+    assert.equal((await act.json()).code, 'NOMADFB');
+    assert.equal((await (await call('u1', 'GET', '/me')).json()).savedCode, null, 'code enregistré effacé après activation');
+  } finally { await close(); }
+});
+
+test('service : code enregistré par utilisateur (sans société) utilisé par activate quand la société existe', async () => {
+  const { svc, store, ready } = setup();
+  await ready;
+  const out = await svc.saveCode({ companyId: null, userId: 'u1', code: 'nomadfb' });
+  assert.equal(out.savedCode, 'NOMADFB');
+  assert.equal(await store.getSavedCode('c1', 'u1'), 'NOMADFB');
+  assert.equal(await store.getSavedCode('c1', 'u2'), null, 'jamais le code d\'un autre utilisateur');
+  assert.equal((await svc.me({ companyId: 'c1', userId: 'u1', req: {} })).savedCode, 'NOMADFB');
+  const act = await svc.activate({ req: {}, access: access(1), body: { chosenNumber: FR(1) } });
+  assert.equal(act.code, 'NOMADFB');
+  assert.equal(await store.getSavedCode('c1', 'u1'), null);
+  await expectCode(svc.saveCode({ companyId: null, userId: 'u1', code: 'NOMADZZZ' }), 'LAUNCH_CODE_UNKNOWN', 404);
+});

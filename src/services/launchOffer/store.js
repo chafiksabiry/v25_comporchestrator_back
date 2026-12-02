@@ -8,6 +8,8 @@ import { CHANNEL_CODES, LAUNCH_POOLS, REMINDER_BEFORE_MS } from './config.js';
  */
 const isDup = (e) => e?.code === 11000;
 const oid = (id) => (mongoose.Types.ObjectId.isValid(String(id)) ? new mongoose.Types.ObjectId(String(id)) : null);
+/** Clés du code enregistré : la société d'abord, puis l'utilisateur (`user:<id>`, inscription avant la création de la société). */
+export const savedKeys = (companyId, userId) => [companyId ? String(companyId) : null, userId ? `user:${userId}` : null].filter(Boolean);
 const plain = (d) => (d && typeof d.toObject === 'function' ? d.toObject() : d);
 
 export async function createMongoStore() {
@@ -67,10 +69,21 @@ export async function createMongoStore() {
       return r.modifiedCount > 0;
     },
     listCredits: async (filter = {}) => (await ReferralCredit.find(filter).sort({ createdAt: 1 }).lean()).map(withId),
-    getSavedCode: async (companyId) => (await LaunchSavedCode.findById(String(companyId)).lean())?.code || null,
+    /** Code de la société, sinon celui que l'utilisateur a saisi à l'inscription avant que sa société existe (`user:<id>`). */
+    async getSavedCode(companyId, userId = null) {
+      for (const id of savedKeys(companyId, userId)) {
+        const code = (await LaunchSavedCode.findById(id).lean())?.code;
+        if (code) return code;
+      }
+      return null;
+    },
+    /** companyId null : enregistré pour l'utilisateur. Effacer (code null) efface les deux ; enregistrer pour la société remplace celui de l'inscription. */
     async setSavedCode(companyId, userId, code) {
-      if (!code) { await LaunchSavedCode.deleteOne({ _id: String(companyId) }); return; }
-      await LaunchSavedCode.updateOne({ _id: String(companyId) }, { $set: { code, userId: String(userId || '') } }, { upsert: true });
+      const keys = savedKeys(companyId, userId);
+      if (!code) { if (keys.length) await LaunchSavedCode.deleteMany({ _id: { $in: keys } }); return; }
+      if (!keys.length) return;
+      await LaunchSavedCode.updateOne({ _id: keys[0] }, { $set: { code, userId: String(userId || '') } }, { upsert: true });
+      if (keys.length > 1) await LaunchSavedCode.deleteMany({ _id: { $in: keys.slice(1) } });
     },
     async addReserve({ phoneNumber, until, identityKey, companyId }) {
       await LaunchNumberReserve.updateOne(
