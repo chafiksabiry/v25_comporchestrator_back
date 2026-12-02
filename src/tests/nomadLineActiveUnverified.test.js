@@ -127,6 +127,10 @@ const ALLOWED = {
   'index.js': ['identity-recover-timer'],
   // NOMAD Traveler (26/11/2026) : identité vérifiée exigée pour un NOUVEL achat (pièces de voyage, paiement unique, nouveau numéro).
   'src/services/nomadTraveler.js': ['verifiedIdentity'],
+  // Opération « 1 mois offert » (PR #323, 02/12/2026) : activate() souscrit un NOUVEL abonnement NOMAD (palier technique nomad_solo ; abonné existant refusé par
+  // existingGate) et achète un NOUVEAU numéro. Il réutilise les gardes du checkout payant (soloCheckoutEligibility, nomadSoloPaymentGate,
+  // purchaseChosenNumberAfterPayment), branchées dans defaultLaunchDeps ; les retirer permettrait d'obtenir un numéro sans identité vérifiée.
+  'src/services/launchOffer/index.js': ['defaultLaunchDeps'],
   'src/services/numberCountry.js': ['defaultVerifiedCountries', 'defaultHasIdentityRecord', 'soloIdentityGate', 'nomadPurchaseIdentityGate', 'checkNumberCountry', 'isSoloProfileStrict'],
 };
 const SKIP = (rel) => rel.startsWith('src/tests/') || rel.startsWith('src/services/identity/') || rel.startsWith('src/models/Identity') || rel === 'src/routes/identityVerification.js';
