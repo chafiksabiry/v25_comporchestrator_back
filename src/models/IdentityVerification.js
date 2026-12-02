@@ -40,6 +40,8 @@ const schema = new mongoose.Schema({
   aiAt: { type: Date, default: null },
   reviewRequestedAt: { type: Date, default: null },
   processingStartedAt: { type: Date, default: null },
+  /** Dossier (refusé ou en revue) dont les images ont été reprises par cet envoi, sans nouveau téléversement. */
+  reusedFrom: { type: String, default: null },
   /** Journal d'accès admin : qui a ouvert quelle image, quand, et les décisions (spec §7.4). */
   accessLog: { type: [{ adminId: String, action: String, fileId: String, at: Date, _id: false }], default: [] },
 }, { timestamps: true });
