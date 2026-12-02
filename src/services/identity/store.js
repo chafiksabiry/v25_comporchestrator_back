@@ -90,8 +90,9 @@ export function createMemoryStore({ now = () => new Date() } = {}) {
     async setFilesExpiry(verificationId, expiresAt) {
       for (const f of files.values()) if (f.verificationId === String(verificationId)) f.expiresAt = expiresAt;
     },
-    async moveFiles(fromId, toId) {
-      for (const f of files.values()) if (f.verificationId === String(fromId)) f.verificationId = String(toId);
+    /** `ids` : seulement ces fichiers (un document remplacé, les autres repris). */
+    async moveFiles(fromId, toId, { ids = null } = {}) {
+      for (const f of files.values()) if (f.verificationId === String(fromId) && (!ids || ids.includes(String(f._id)))) f.verificationId = String(toId);
     },
   };
 }
@@ -150,6 +151,9 @@ export async function createMongoStore() {
     },
     async deleteFilesOf(verificationId) { await F.deleteMany({ verificationId: String(verificationId) }); },
     async setFilesExpiry(verificationId, expiresAt) { await F.updateMany({ verificationId: String(verificationId) }, { $set: { expiresAt } }); },
-    async moveFiles(fromId, toId) { await F.updateMany({ verificationId: String(fromId) }, { $set: { verificationId: String(toId) } }); },
+    async moveFiles(fromId, toId, { ids = null } = {}) {
+      const only = ids ? { _id: { $in: ids.filter((x) => /^[0-9a-f]{24}$/i.test(String(x))) } } : {};
+      await F.updateMany({ verificationId: String(fromId), ...only }, { $set: { verificationId: String(toId) } });
+    },
   };
 }
