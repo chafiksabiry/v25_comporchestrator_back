@@ -64,7 +64,9 @@ export async function callerAccess(req) {
       isOwner: !d.isAgent && d.isOwner === true,
       permissions: d.permissions && typeof d.permissions === 'object' ? d.permissions : {},
     };
-    companyByUser.set(String(userId), { access, expires: Date.now() + CACHE_TTL_MS });
+    // Jamais de cache sans société : juste après l'inscription, la société est créée quelques secondes plus tard ; garder « aucune société »
+    // 60 s refusait toutes les lectures du nouveau compte (recette du 02/12/2026, écran « PAY-STATUS »).
+    if (companyId || companyIds.length) companyByUser.set(String(userId), { access, expires: Date.now() + CACHE_TTL_MS });
     return access;
   } catch (error) {
     if (error instanceof ScopeError) throw error;
