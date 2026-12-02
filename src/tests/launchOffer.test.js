@@ -66,7 +66,7 @@ function fakeStripe() {
   return st;
 }
 
-function setup({ env = ENV_ON, now = T0, identities = {}, former = new Set(), referrers = {}, gates = {} } = {}) {
+function setup({ env = ENV_ON, now = T0, identities = {}, unpaid = new Set(), referrers = {}, gates = {} } = {}) {
   const store = createMemoryStore();
   const stripe = fakeStripe();
   const clock = { now };
@@ -78,7 +78,7 @@ function setup({ env = ENV_ON, now = T0, identities = {}, former = new Set(), re
     paymentGate: async () => gates.payment || { ok: true },
     normalizeChosen: (c) => (c?.phoneNumber ? { phoneNumber: c.phoneNumber, country: cfg.normCountry(c.country) } : null),
     identityOf: async (companyId) => ({ key: identities[companyId] || `doc:${companyId}` }),
-    wasNomadSubscriber: async ({ companyId }) => former.has(companyId),
+    hasUnpaidNomad: async ({ companyId, identityKey }) => unpaid.has(companyId) || unpaid.has(identityKey),
     resolvePlan: async () => ({ priceId: 'price_nomad', amounts: { eur: 1999, usd: 1999, gbp: 1999, cad: 2999 }, baseCurrency: 'eur' }),
     currencyFor: (country) => ({ US: 'usd', GB: 'gbp', CA: 'cad' }[country] || 'eur'),
     account: async (userId) => ({ email: `${userId}@test`, fullName: `Prenom${userId} Nom` }),
@@ -215,13 +215,34 @@ test('plafond atomique : 40 activations simultanées sur NOMADFB -> exactement 2
   assert.equal((await svc.checkCode('NOMADFB')).reason, 'full');
 });
 
-test('une fois par personne vérifiée (deux sociétés, même document) et jamais pour un ancien abonné NOMAD', async () => {
-  const { svc, ready } = setup({ identities: { c1: 'doc:SAME', c2: 'doc:SAME' }, former: new Set(['c3']) });
+test('une fois par personne vérifiée (deux sociétés, même document) : ALREADY_USED seulement si un mois offert a déjà été obtenu', async () => {
+  const { svc, ready } = setup({ identities: { c1: 'doc:SAME', c2: 'doc:SAME' } });
   await ready;
   await svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
   await expectCode(svc.activate({ req: {}, access: access(2), body: { code: 'NOMADFB', chosenNumber: FR(2) } }), 'LAUNCH_CODE_ALREADY_USED', 409);
   await expectCode(svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } }), 'LAUNCH_CODE_ALREADY_USED', 409);
-  await expectCode(svc.activate({ req: {}, access: access(3), body: { code: 'NOMADFB', chosenNumber: FR(3) } }), 'LAUNCH_CODE_ALREADY_USED', 409);
+  assert.equal(cfg.errorBody('LAUNCH_CODE_ALREADY_USED').message, 'Vous avez déjà bénéficié du mois offert.');
+  assert.equal(cfg.errorBody('LAUNCH_CODE_ALREADY_USED').messages.en, 'You’ve already had your free month.');
+});
+
+test('décision du 02/12 : ancien abonné NOMAD à jour → éligible ; impayé (société ou même identité) → LAUNCH_UNPAID_BALANCE', async () => {
+  // c3 : ancien abonné (abonnement terminé, payé) : plus aucune exclusion.
+  const ok = setup();
+  await ok.ready;
+  const me3 = await ok.svc.me({ companyId: 'c3', userId: 'u3', req: {} });
+  assert.equal(me3.eligible, true); assert.equal(me3.ineligibleReason, null);
+  assert.equal((await ok.svc.activate({ req: {}, access: access(3), body: { code: 'NOMADFB', chosenNumber: FR(3) } })).activated, true);
+  // Impayé sur une autre société avec le même document : refus distinct, rien de pris.
+  const bad = setup({ identities: { c4: 'doc:DEBT' }, unpaid: new Set(['doc:DEBT']) });
+  await bad.ready;
+  const me4 = await bad.svc.me({ companyId: 'c4', userId: 'u4', req: {} });
+  assert.equal(me4.eligible, false); assert.equal(me4.ineligibleReason, 'UNPAID');
+  await expectCode(bad.svc.activate({ req: {}, access: access(4), body: { code: 'NOMADFB', chosenNumber: FR(4) } }), 'LAUNCH_UNPAID_BALANCE', 409);
+  assert.equal(bad.store.pools.get('fr_facebook').used, 0);
+  assert.equal(bad.stripe.calls.subs.length, 0);
+  const body = cfg.errorBody('LAUNCH_UNPAID_BALANCE');
+  assert.equal(body.message, 'Un paiement HARX Nomad est en attente : régularisez-le pour profiter de l’offre.');
+  assert.equal(body.messages.en, 'A HARX Nomad payment is outstanding: settle it to use this offer.');
 });
 
 test('échec Stripe : place rendue, aucune activation enregistrée, réessai possible', async () => {
@@ -515,8 +536,8 @@ test('routes : vérification limitée à 10 essais / heure / IP, admin protégé
 
 test('erreurs T19 : corps FR/EN', () => {
   const b = cfg.errorBody('LAUNCH_CODE_ALREADY_USED');
-  assert.equal(b.message, 'Vous avez déjà profité d’un mois offert.');
-  assert.equal(b.messages.en, 'You’ve already used a free month.');
+  assert.equal(b.message, 'Vous avez déjà bénéficié du mois offert.');
+  assert.equal(b.messages.en, 'You’ve already had your free month.');
   assert.equal(cfg.errorBody('LAUNCH_OFFER_CLOSED').messages.fr, 'L’opération « 1 mois offert » est terminée.');
   assert.ok(new LaunchError('X', 400) instanceof Error);
 });

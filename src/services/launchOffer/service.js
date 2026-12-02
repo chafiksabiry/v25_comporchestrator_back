@@ -110,12 +110,16 @@ export function createLaunchOfferService(deps) {
     return { savedCode: inspected.code, check: publicCheck(inspected) };
   }
 
-  /** Personne vérifiée déjà servie, ou ancien abonné NOMAD (cette société ou une autre avec la même identité). */
+  /**
+   * Mois offert RÉELLEMENT déjà obtenu par cette personne vérifiée ou cette société. Décision du fondateur (02/12/2026) : un ancien
+   * abonné NOMAD à jour de ses paiements peut en profiter ; seul un impayé l'empêche (voir hasUnpaid).
+   */
   async function alreadyServed({ companyId, identityKey }) {
-    if (await store.findRedemption({ identityKey })) return true;
-    if (await store.findRedemption({ companyId: String(companyId) })) return true;
-    return Boolean(await deps.wasNomadSubscriber({ companyId, identityKey }));
+    if (identityKey && (await store.findRedemption({ identityKey }))) return true;
+    return Boolean(await store.findRedemption({ companyId: String(companyId) }));
   }
+  /** Impayé NOMAD (abonnement `past_due` / `unpaid`) de cette société ou d'une autre société vérifiée avec le même document. */
+  const hasUnpaid = async ({ companyId, identityKey }) => Boolean(await deps.hasUnpaidNomad({ companyId, identityKey }));
 
   /**
    * POST /activate. `req` sert aux gardes NOMAD existantes (jeton) ; `access` = titulaire contrôlé par la route.
@@ -154,6 +158,7 @@ export function createLaunchOfferService(deps) {
     if (!identity?.key) throw new PassThrough(403, { error: 'Identity not verified', code: 'IDENTITY_NOT_VERIFIED' });
     const identityKey = identity.key;
     if (await alreadyServed({ companyId, identityKey })) throw refuse(ERR.ALREADY_USED);
+    if (await hasUnpaid({ companyId, identityKey })) throw refuse(ERR.UNPAID);
     // Numéro gardé en réserve après un mois offert arrêté : jamais redonné à la même personne vérifiée.
     const reserve = await store.findReserve(chosen.phoneNumber);
     if (reserve && (new Date(reserve.until).getTime() > now() || (reserve.identityKeys || []).includes(identityKey))) {
@@ -334,6 +339,7 @@ export function createLaunchOfferService(deps) {
       else {
         const identity = await deps.identityOf(companyId).catch(() => null);
         if (identity?.key && (await alreadyServed({ companyId, identityKey: identity.key }))) { eligible = false; ineligibleReason = 'ALREADY_USED'; }
+        else if (await hasUnpaid({ companyId, identityKey: identity?.key || null }).catch(() => false)) { eligible = false; ineligibleReason = 'UNPAID'; }
       }
     }
     return {

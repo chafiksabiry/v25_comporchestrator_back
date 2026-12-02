@@ -29,7 +29,7 @@ export function createLaunchOfferRoutes({ service, limiter = createRateLimiter(C
   const send = (res, e) => {
     if (e instanceof PassThrough) return res.status(e.status).json(e.body);
     if (e instanceof LaunchError) {
-      const known = e.code.startsWith('LAUNCH_CODE_') || e.code === 'LAUNCH_OFFER_CLOSED';
+      const known = e.code.startsWith('LAUNCH_CODE_') || e.code === 'LAUNCH_OFFER_CLOSED' || e.code === 'LAUNCH_UNPAID_BALANCE';
       return res.status(e.status).json(known ? errorBody(e.code, e.extra) : { error: e.code, code: e.code, ...e.extra });
     }
     console.error('[mois-offert]', e?.message || e);

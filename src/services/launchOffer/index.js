@@ -13,6 +13,7 @@ import { clientIp } from '../../integrations/clientIp.js';
 const metadataOf = (m) => (m instanceof Map ? Object.fromEntries(m.entries()) : m && typeof m === 'object' ? m : {});
 const tierOf = (sub) => callcenterTierFromMetadata(metadataOf(sub?.planId?.metadata));
 const LIVE = ['active', 'trialing', 'past_due', 'unpaid'];
+const UNPAID_STATUSES = ['past_due', 'unpaid'];
 
 async function users() { return mongoose.connection.db.collection('users'); }
 
@@ -55,13 +56,16 @@ export async function defaultLaunchDeps() {
       if (!v) return null;
       return { key: v.fingerprints?.document ? `doc:${v.fingerprints.document}` : `verification:${v._id}` };
     },
-    /** Ancien abonné NOMAD (Solo ou Traveler), pour cette société ou toute société vérifiée avec le même document. Abonnement jamais payé exclu. */
-    wasNomadSubscriber: async ({ companyId, identityKey }) => {
+    /**
+     * Impayé NOMAD (Solo ou Traveler, statut Stripe `past_due` / `unpaid`) de cette société ou de toute société vérifiée avec le même
+     * document. Décision du fondateur (02/12/2026) : être ancien abonné n'exclut plus du mois offert, seul un impayé l'empêche.
+     */
+    hasUnpaidNomad: async ({ companyId, identityKey }) => {
       const ids = new Set([String(companyId)]);
       if (identityKey?.startsWith('doc:')) {
         for (const c of await IdentityVerification.distinct('companyId', { 'fingerprints.document': identityKey.slice(4) })) ids.add(String(c));
       }
-      return (await nomadSubs([...ids])).some((s) => !['incomplete', 'incomplete_expired'].includes(s.status));
+      return (await nomadSubs([...ids])).some((s) => UNPAID_STATUSES.includes(String(s.status)));
     },
     resolvePlan: async (priceId) => {
       let id = priceId ? String(priceId) : null;
