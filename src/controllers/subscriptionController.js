@@ -22,6 +22,7 @@ import { callcenterTierFromMetadata } from '../services/callcenterTier.js';
 import { soloCheckoutEligibility } from '../services/numberAvailability.js';
 import { onStripeSubscriptionEnded } from '../services/nomadNumberLifecycle.js';
 import { existingNomadSubscriptionGate, nomadPendingNumberPurchase, nomadSoloPaymentGate, purchaseChosenNumberAfterPayment } from '../services/nomadSoloPayment.js';
+import { launchOfferService, numberWithheldFrom } from '../services/launchOffer/index.js';
 
 function numberOrNull(value) {
   const n = Number(value);
@@ -281,6 +282,10 @@ export const subscriptionController = {
         if (!eligibility.ok) return res.status(eligibility.status).json(eligibility.body);
         const nomadGate = await nomadSoloPaymentGate(req, { companyId, userId: access.userId, chosenNumber: req.body?.chosenNumber });
         if (!nomadGate.ok) return res.status(nomadGate.status).json(nomadGate.body);
+        // Opération « 1 mois offert » : un numéro retiré après un mois offert arrêté sans carte n'est jamais redonné à la même personne.
+        if (await numberWithheldFrom(companyId, nomadGate.chosen.phoneNumber)) {
+          return res.status(409).json({ error: 'Number no longer available', code: 'NUMBER_NO_LONGER_AVAILABLE', message: 'Ce numéro n’est plus disponible : rien n’a été payé. Choisissez un autre numéro.' });
+        }
         nomadChosenNumber = nomadGate.chosen;
       }
       // Devise du pays (EUR, USD, GBP, CAD) si le prix Stripe la propose, au montant que ce prix fixe pour elle (Nomad Solo : 29,99 en CAD) ; sinon celle du prix.
@@ -598,9 +603,15 @@ export const subscriptionController = {
         case 'price.updated':
           await handlePriceUpdated(event.data.object);
           break;
+        case 'customer.subscription.trial_will_end':
+        case 'charge.refunded':
+        case 'charge.dispute.created':
+          break; // traités seulement par l'opération « 1 mois offert » (ci-dessous)
         default:
           console.log(`Unhandled event type ${event.type}`);
       }
+      // Opération « 1 mois offert » (services/launchOffer) : jamais bloquant pour les traitements existants ci-dessus.
+      await handleLaunchOfferEvent(event);
 
       res.json({ received: true });
     } catch (error) {
@@ -608,6 +619,41 @@ export const subscriptionController = {
     }
   }
 };
+
+/**
+ * Opération « 1 mois offert » : premier vrai paiement d'un filleul (crédit du parrain), fin sans carte (numéro en réserve 30 jours),
+ * rappel J-3 de secours, carte ajoutée (Checkout `setup`, portail client), remboursement / contestation sous 30 jours (crédit annulé).
+ * Les abonnements et factures hors opération sont ignorés (recherche par identifiant d'abonnement / de client).
+ */
+export async function handleLaunchOfferEvent(event, { service = launchOfferService } = {}) {
+  try {
+    const obj = event?.data?.object;
+    const svc = await service();
+    switch (event?.type) {
+      case 'invoice.paid':
+      case 'invoice.payment_succeeded':
+        return await svc.onInvoicePaid(obj);
+      case 'customer.subscription.deleted':
+        return await svc.onSubscriptionDeleted(obj);
+      case 'customer.subscription.updated':
+        if (obj?.status === 'canceled') await svc.onSubscriptionDeleted(obj);
+        return await svc.onSubscriptionUpdated(obj);
+      case 'customer.subscription.trial_will_end':
+        return await svc.onTrialWillEnd(obj);
+      case 'checkout.session.completed':
+        return obj?.mode === 'setup' ? await svc.applySetupSession(obj) : null;
+      case 'charge.refunded':
+        return await svc.onRefundOrDispute(obj, 'refunded');
+      case 'charge.dispute.created':
+        return await svc.onRefundOrDispute(obj, 'disputed');
+      default:
+        return null;
+    }
+  } catch (error) {
+    console.error(`[mois-offert] webhook ${event?.type} :`, error?.message || error);
+    return null;
+  }
+}
 
 /**
  * Parcours Nomad : achat du numéro choisi déclenché aussi par le webhook Stripe (si la confirmation du navigateur n'arrive pas).

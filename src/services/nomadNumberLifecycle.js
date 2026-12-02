@@ -126,6 +126,8 @@ const defaultDeps = () => ({
   excludedNumbers: () => config.twilioInventoryExclude || [],
   trialNumbers: () => configuredTrialNumbers(),
   foreignHost: (voiceUrl) => foreignHarxHost(voiceUrl),
+  /** Fin de la réserve « 1 mois offert » du numéro (ms) ou null : le délai de 30 jours avant résiliation Twilio court après elle. */
+  reserveUntil: async (phoneNumber) => (await import('./launchOffer/index.js')).launchReserveUntil(phoneNumber),
   log: (...a) => console.log(TAG, ...a),
   warn: (...a) => console.warn(TAG, ...a),
 });
@@ -305,9 +307,14 @@ export async function releaseUnclaimedNomadNumbers({ now = Date.now(), releaseEn
   };
   for (const sub of (await deps.subscriptionsWithEntries(['detached', 'releasing'])) || []) {
     for (const e of sub.numberLifecycle || []) {
-      const due = e.status === 'detached' && time(e.detachedAt) + NUMBER_RELEASE_AFTER_MS <= now;
+      let due = e.status === 'detached' && time(e.detachedAt) + NUMBER_RELEASE_AFTER_MS <= now;
       const staleLock = e.status === 'releasing' && time(e.lockAt) + RELEASE_LOCK_MS <= now;
       if (!due && !staleLock) continue;
+      // Numéro d'un mois offert arrêté sans carte : 30 jours de réserve (jamais proposé), PUIS les 30 jours habituels dans le stock.
+      if (due && deps.reserveUntil) {
+        const until = await deps.reserveUntil(String(e.phoneNumber || '')).catch(() => null);
+        if (until && until + NUMBER_RELEASE_AFTER_MS > now) { out.waiting += 1; due = false; continue; }
+      }
       const open = ['detached', 'releasing'];
       const e164 = String(e.phoneNumber || '');
       try {

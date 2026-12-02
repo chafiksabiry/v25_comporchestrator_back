@@ -718,7 +718,11 @@ class PhoneNumberService {
     const docs = await PhoneNumber.find({ phoneNumber: { $in: owned.map((n) => n.phoneNumber) } })
       .select('phoneNumber companyId status billingStatus').lean();
     const taken = await heldNumbers(docs);
-    return owned.filter((n) => !taken.has(n.phoneNumber));
+    const free = owned.filter((n) => !taken.has(n.phoneNumber));
+    // Opération « 1 mois offert » : numéro d'un mois offert arrêté sans carte, gardé 30 jours en réserve (jamais proposé ni repris).
+    const { reservedLaunchNumbers } = await import('./launchOffer/index.js');
+    const reserved = await reservedLaunchNumbers(free.map((n) => n.phoneNumber));
+    return reserved.size ? free.filter((n) => !reserved.has(n.phoneNumber)) : free;
   }
 
   /**

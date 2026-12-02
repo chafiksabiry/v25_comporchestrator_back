@@ -19,6 +19,9 @@ function getStripe() {
   return new Stripe(config.stripeSecretKey);
 }
 
+/** Client Stripe brut (opération « 1 mois offert » : abonnement d'essai côté serveur, solde client du parrain). Lève si non configuré. */
+export function stripeClient() { return getStripe(); }
+
 let sharedClient = null;
 /** Client Stripe partagé (réutilisé pour le cache des prix de sièges) ; null si Stripe n'est pas configuré. */
 function getSharedClient() {

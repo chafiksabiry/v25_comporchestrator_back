@@ -1,0 +1,653 @@
+import crypto from 'crypto';
+import {
+  CHANNEL_CODES, CHANNEL_LABELS, ERR, LAUNCH_METADATA_KEY, LAUNCH_OFFER_END, LAUNCH_OFFER_ID, LAUNCH_POOLS, MAX_REFERRAL_MONTHS,
+  MAX_REFERRALS_PER_CODE, NUMBER_RESERVE_MS, REASON_OF, REFERRAL_CHANNEL_BY_COUNTRY, REFERRAL_CLAWBACK_MS, REFERRAL_POOL_BY_COUNTRY,
+  STATUS_OF, addOneCalendarMonth, errorBody, firstNameOf, launchOfferOpen, normCountry, normalizeCode, offerStatus, randomReferralCode,
+  referralCodeBase, referralCodeCandidate,
+} from './config.js';
+
+/**
+ * Service de l'opération « 1 mois offert » + parrainage (NOTE.md §2 à §7, décisions du 01/12/2026). Toutes les dépendances
+ * (base, Stripe, gardes NOMAD existantes, achat du numéro, e-mails) sont injectées : les tests tournent sans base ni Stripe.
+ *
+ * Règles :
+ *  - place prise à l'ACTIVATION (jamais à la saisie) : réserve du code (5 filleuls par code parrain) puis réserve du pays / du canal ;
+ *    toute prise est rendue si une étape suivante échoue (Stripe, enregistrement) ;
+ *  - une fois par personne vérifiée (empreinte du document, index unique) et par société ; jamais pour un ancien abonné NOMAD ;
+ *  - pays du code = pays du numéro choisi (codes de canal) ; codes parrains valables dans les 4 pays NOMAD, réserve du pays ;
+ *  - abonnement Stripe créé côté serveur, sans Checkout : trial_end = activation + 1 mois calendaire, arrêt sans carte ;
+ *  - parrain : 1 mois (solde client Stripe, sa devise) au PREMIER paiement > 0 de chaque filleul, 3 au plus, idempotent ; rien si le
+ *    parrain a arrêté ; annulé si remboursement / contestation du filleul sous 30 jours ; suspendu si un signal de fraude existe.
+ */
+export class LaunchError extends Error {
+  constructor(code, status, extra = {}) {
+    super(code);
+    this.code = code;
+    this.status = status;
+    this.extra = extra;
+  }
+}
+const refuse = (code, extra) => new LaunchError(code, STATUS_OF[code] || 409, extra);
+/** Refus d'une garde existante ({status, body}) relayé tel quel. */
+class PassThrough extends Error {
+  constructor(status, body) { super(body?.code || 'refused'); this.status = status; this.body = body; }
+}
+
+const ACTIVE_SUB = ['active', 'trialing', 'past_due', 'unpaid'];
+const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, 32);
+const iso = (d) => (d ? new Date(d).toISOString() : null);
+const subIdOfInvoice = (inv) => {
+  const s = inv?.subscription ?? inv?.parent?.subscription_details?.subscription ?? inv?.lines?.data?.[0]?.subscription ?? null;
+  return s && typeof s === 'object' ? s.id : s;
+};
+const metaOfInvoice = (inv) => inv?.subscription_details?.metadata || inv?.parent?.subscription_details?.metadata || {};
+const customerIdOf = (x) => (x && typeof x === 'object' ? x.id : x) || null;
+
+export function createLaunchOfferService(deps) {
+  const store = deps.store;
+  const now = () => (deps.now ? deps.now() : Date.now());
+  const env = deps.env || process.env;
+  const log = deps.log || ((...a) => console.log('[mois-offert]', ...a));
+  const warn = deps.warn || ((...a) => console.warn('[mois-offert]', ...a));
+  const isOpen = () => launchOfferOpen({ env, now: now() });
+
+  /** État d'un code pour la vérification publique et l'activation (sans prendre de place). */
+  async function inspectCode(raw) {
+    const code = normalizeCode(raw);
+    if (!code) return { code, error: ERR.UNKNOWN };
+    if (!isOpen()) {
+      // Opération close : un code connu « a expiré » (T4), un code inconnu reste inconnu.
+      const known = await store.findCode(code);
+      return { code, doc: known, error: known ? (now() >= LAUNCH_OFFER_END.getTime() ? ERR.EXPIRED : ERR.CLOSED) : ERR.UNKNOWN };
+    }
+    const doc = await store.findCode(code);
+    if (!doc) return { code, error: ERR.UNKNOWN };
+    if (doc.active === false) return { code, doc, error: ERR.EXPIRED };
+    if (doc.kind === 'referral') {
+      if ((doc.used || 0) >= MAX_REFERRALS_PER_CODE) return { code, doc, error: ERR.FULL };
+      const pools = await store.listPools();
+      const anyRoom = pools.some((p) => Object.values(REFERRAL_POOL_BY_COUNTRY).includes(p.pool) && p.used < p.cap);
+      if (!anyRoom) return { code, doc, error: ERR.FULL };
+      return { code, doc };
+    }
+    const pool = (await store.listPools()).find((p) => p.pool === doc.pool);
+    if (!pool || pool.used >= pool.cap) return { code, doc, error: ERR.FULL };
+    return { code, doc };
+  }
+
+  function publicCheck({ code, doc, error }) {
+    if (error) return { valid: false, code, reason: REASON_OF[error] || 'unknown', errorCode: error, ...pickMsg(error) };
+    return {
+      valid: true,
+      code,
+      kind: doc.kind,
+      country: doc.kind === 'channel' ? doc.country : null,
+      channel: doc.kind === 'channel' ? doc.channel : null,
+      ...(doc.kind === 'referral' ? { referrerFirstName: doc.referrerFirstName || null } : {}),
+      endsAt: LAUNCH_OFFER_END.toISOString(),
+      offerOpen: true,
+    };
+  }
+  const pickMsg = (error) => { const b = errorBody(error); return { message: b.message, messages: b.messages }; };
+
+  async function checkCode(raw) {
+    return publicCheck(await inspectCode(raw));
+  }
+
+  async function saveCode({ companyId, userId, code: raw }) {
+    if (raw == null || String(raw).trim() === '') {
+      await store.setSavedCode(companyId, userId, null);
+      return { savedCode: null };
+    }
+    const inspected = await inspectCode(raw);
+    if (inspected.error === ERR.UNKNOWN) throw refuse(ERR.UNKNOWN);
+    await store.setSavedCode(companyId, userId, inspected.code);
+    return { savedCode: inspected.code, check: publicCheck(inspected) };
+  }
+
+  /** Personne vérifiée déjà servie, ou ancien abonné NOMAD (cette société ou une autre avec la même identité). */
+  async function alreadyServed({ companyId, identityKey }) {
+    if (await store.findRedemption({ identityKey })) return true;
+    if (await store.findRedemption({ companyId: String(companyId) })) return true;
+    return Boolean(await deps.wasNomadSubscriber({ companyId, identityKey }));
+  }
+
+  /**
+   * POST /activate. `req` sert aux gardes NOMAD existantes (jeton) ; `access` = titulaire contrôlé par la route.
+   * @returns {Promise<object>} réponse 201
+   */
+  async function activate({ req, access, body = {} }) {
+    const companyId = String(access.companyId);
+    const userId = String(access.userId);
+    if (!isOpen()) throw refuse(ERR.CLOSED);
+    const raw = body.code != null && String(body.code).trim() !== '' ? body.code : await store.getSavedCode(companyId);
+    const inspected = await inspectCode(raw);
+    if (inspected.error) throw refuse(inspected.error);
+    const codeDoc = inspected.doc;
+
+    // Gardes NOMAD de checkout/init, dans le même ordre : abonnement existant, identité vérifiée, puis numéro (essai + disponibilité).
+    const existing = await deps.existingGate(companyId);
+    if (!existing.ok) throw new PassThrough(existing.status, existing.body);
+    const eligibility = await deps.eligibility(req, companyId);
+    if (!eligibility.ok) throw new PassThrough(eligibility.status, eligibility.body);
+    const chosen = deps.normalizeChosen(body.chosenNumber);
+    if (!chosen) throw new PassThrough(400, { error: 'Chosen number required', code: 'CHOSEN_NUMBER_REQUIRED' });
+    const country = normCountry(chosen.country);
+    let pool; let channel;
+    if (codeDoc.kind === 'channel') {
+      if (normCountry(codeDoc.country) !== country) throw refuse(ERR.COUNTRY, { codeCountry: codeDoc.country, chosenCountry: country });
+      pool = codeDoc.pool; channel = codeDoc.channel;
+    } else {
+      pool = REFERRAL_POOL_BY_COUNTRY[country]; channel = REFERRAL_CHANNEL_BY_COUNTRY[country];
+      if (!pool) throw refuse(ERR.COUNTRY, { codeCountry: null, chosenCountry: country });
+      if (String(codeDoc.referrerCompanyId) === companyId) throw refuse(ERR.ALREADY_USED);
+    }
+    const gate = await deps.paymentGate(req, { companyId, userId, chosenNumber: body.chosenNumber });
+    if (!gate.ok) throw new PassThrough(gate.status, gate.body);
+
+    const identity = await deps.identityOf(companyId);
+    if (!identity?.key) throw new PassThrough(403, { error: 'Identity not verified', code: 'IDENTITY_NOT_VERIFIED' });
+    const identityKey = identity.key;
+    if (await alreadyServed({ companyId, identityKey })) throw refuse(ERR.ALREADY_USED);
+    // Numéro gardé en réserve après un mois offert arrêté : jamais redonné à la même personne vérifiée.
+    const reserve = await store.findReserve(chosen.phoneNumber);
+    if (reserve && (new Date(reserve.until).getTime() > now() || (reserve.identityKeys || []).includes(identityKey))) {
+      throw new PassThrough(409, { error: 'Number no longer available', code: 'NUMBER_NO_LONGER_AVAILABLE' });
+    }
+
+    const account = (await deps.account(userId).catch(() => null)) || {};
+    const firstName = firstNameOf(account.fullName);
+    const ipHash = deps.ipOf ? sha(deps.ipOf(req) || '') : null;
+    const deviceHash = req?.headers?.['x-harx-device'] ? sha(req.headers['x-harx-device']) : null;
+    const flags = [];
+    if (codeDoc.kind === 'referral') {
+      if (codeDoc.referrerIdentityKey && codeDoc.referrerIdentityKey === identityKey) flags.push('same_identity_as_referrer');
+      if (ipHash && codeDoc.referrerIpHash && codeDoc.referrerIpHash === ipHash) flags.push('same_ip_as_referrer');
+    }
+
+    // 1) Identité + société (index uniques), 2) place du code parrain, 3) réserve : chaque prise rendue si la suite échoue.
+    const ins = await store.insertRedemption({
+      offer: LAUNCH_OFFER_ID, code: inspected.code, kind: codeDoc.kind, channel, country, pool, companyId, userId, firstName,
+      identityKey, referrerCode: codeDoc.kind === 'referral' ? inspected.code : null, referrerCompanyId: codeDoc.referrerCompanyId || null,
+      phoneNumber: chosen.phoneNumber, ipHash, deviceHash, flags, status: 'activating',
+    });
+    if (!ins.ok) throw refuse(ERR.ALREADY_USED);
+    const redemptionId = ins.id;
+    const undo = [() => store.deleteRedemption(redemptionId)];
+    const rollback = async () => { for (const f of undo.reverse()) { try { await f(); } catch (e) { warn('retour arrière incomplet :', e?.message || e); } } };
+    try {
+      if (codeDoc.kind === 'referral') {
+        if (!(await store.takeCodeSlot(inspected.code, MAX_REFERRALS_PER_CODE))) throw refuse(ERR.FULL);
+        undo.push(() => store.releaseCodeSlot(inspected.code));
+      }
+      if (!(await store.takePool(pool))) throw refuse(ERR.FULL);
+      undo.push(() => store.releasePool(pool));
+    } catch (e) {
+      await rollback();
+      throw e;
+    }
+
+    // Abonnement Stripe côté serveur (aucune session Checkout, aucun code promo Stripe).
+    let plan; let customerId; let subscription;
+    const activatedAt = new Date(now());
+    const trialEndsAt = addOneCalendarMonth(activatedAt);
+    try {
+      plan = await deps.resolvePlan(body.priceId);
+      const currency = deps.currencyFor(country, plan);
+      customerId = await deps.ensureCustomer({ companyId, userId, email: account.email, name: account.fullName, country });
+      subscription = await deps.stripe.subscriptions.create({
+        customer: customerId,
+        items: [{ price: plan.priceId }],
+        currency,
+        trial_end: Math.floor(trialEndsAt.getTime() / 1000),
+        trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
+        payment_settings: { save_default_payment_method: 'on_subscription' },
+        metadata: {
+          [LAUNCH_METADATA_KEY]: LAUNCH_OFFER_ID, userId, companyId, code: inspected.code, country, channel,
+          redemptionId, ...(codeDoc.referrerCompanyId ? { referrerCompanyId: String(codeDoc.referrerCompanyId) } : {}),
+        },
+      }, { idempotencyKey: `harx-launch-${redemptionId}` });
+      undo.push(() => deps.stripe.subscriptions.cancel(subscription.id));
+      plan.currency = currency;
+    } catch (e) {
+      warn(`activation ${redemptionId} : Stripe en échec, place rendue :`, e?.message || e);
+      await rollback();
+      throw new LaunchError('LAUNCH_STRIPE_FAILED', 502, { retryable: true });
+    }
+    try {
+      await deps.activateLocal({ userId, companyId, subscriptionId: subscription.id, customerId });
+    } catch (e) {
+      warn(`activation ${redemptionId} : enregistrement de l'abonnement en échec, abonnement Stripe arrêté et place rendue :`, e?.message || e);
+      await rollback();
+      throw new LaunchError('LAUNCH_STATE_UNAVAILABLE', 503, { retryable: true });
+    }
+    const priceCents = plan.amounts?.[plan.currency] ?? null;
+    await store.updateRedemption(redemptionId, {
+      status: 'trialing', stripeCustomerId: customerId, subscriptionId: subscription.id, currency: String(plan.currency).toUpperCase(),
+      priceCents, activatedAt, trialEndsAt,
+    });
+    log(`mois offert activé : société ${companyId}, code ${inspected.code}, canal ${channel}, jusqu'au ${trialEndsAt.toISOString()}`);
+
+    let numberPurchase = null;
+    try {
+      numberPurchase = await deps.purchaseNumber({ companyId, userId, chosen, currency: String(plan.currency).toUpperCase(), redemptionId });
+      await store.updateRedemption(redemptionId, { numberPurchase });
+    } catch (e) {
+      warn(`achat du numéro après activation ${redemptionId} en échec :`, e?.message || e);
+      numberPurchase = { status: 'failed', code: 'NUMBER_PURCHASE_FAILED', phoneNumber: chosen.phoneNumber };
+    }
+    await store.setSavedCode(companyId, userId, null).catch(() => undefined);
+    // Jamais bloquant : e-mail 1 (T15) et code parrain du nouvel abonné.
+    Promise.resolve().then(() => sendWelcome(redemptionId)).catch(() => undefined);
+    Promise.resolve().then(() => ensureReferralCode({ companyId, userId, firstName, identityKey })).catch(() => undefined);
+    return {
+      activated: true, code: inspected.code, channel, country, trialEndsAt: iso(trialEndsAt), currency: String(plan.currency).toUpperCase(),
+      priceCents, subscriptionStatus: subscription.status || 'trialing', numberPurchase,
+    };
+  }
+
+  /** Code parrain NOMAD+prénom de cet abonné (créé au premier appel, jamais réutilisé). */
+  async function ensureReferralCode({ companyId, userId, firstName, identityKey = null, ipHash = null }) {
+    const existing = await store.findReferralCodeOfCompany(companyId);
+    if (existing) {
+      if (ipHash && existing.referrerIpHash !== ipHash) await store.updateCode(existing.code, { referrerIpHash: ipHash });
+      return existing;
+    }
+    const base = referralCodeBase(firstName);
+    const doc = (code) => ({
+      code, kind: 'referral', country: null, channel: null, pool: null, used: 0, active: true, creditsGranted: 0,
+      referrerUserId: String(userId || ''), referrerCompanyId: String(companyId), referrerFirstName: firstName || null,
+      referrerIdentityKey: identityKey, referrerIpHash: ipHash,
+    });
+    for (let attempt = 1; attempt <= 50; attempt += 1) {
+      const code = base ? referralCodeCandidate(base, attempt) : randomReferralCode(deps.random);
+      if (await store.insertCode(doc(code))) return store.findCode(code);
+      // Insertion refusée parce que la société a déjà son code (course entre deux appels) : on le relit.
+      const mine = await store.findReferralCodeOfCompany(companyId);
+      if (mine) return mine;
+    }
+    throw new Error('referral code generation exhausted');
+  }
+
+  async function referralView(companyId) {
+    const doc = await store.findReferralCodeOfCompany(companyId);
+    if (!doc) return null;
+    const reds = (await store.listRedemptions({ referrerCode: doc.code })).filter((r) => r.status !== 'activating');
+    const credits = await store.listCredits({ referrerCode: doc.code });
+    const count = reds.length;
+    const closedReason = count >= MAX_REFERRALS_PER_CODE ? 'max_referrals' : (!isOpen() ? 'offer_ended' : null);
+    return {
+      code: doc.code,
+      closed: Boolean(closedReason),
+      closedReason,
+      referrals: reds.map((r) => ({ firstName: r.firstName || null, country: r.country, status: r.status === 'paid' ? 'paying' : r.status === 'stopped' ? 'stopped' : 'signed_up', activatedAt: iso(r.activatedAt) })),
+      count,
+      maxReferrals: MAX_REFERRALS_PER_CODE,
+      monthsEarned: credits.filter((c) => c.status === 'granted').length,
+      maxMonths: MAX_REFERRAL_MONTHS,
+      shareUrl: `/nomad/inscription?code=${doc.code}`,
+    };
+  }
+
+  /** GET /referral : crée le code si la société a un abonnement NOMAD actif. */
+  async function myReferral({ companyId, userId, req }) {
+    const nomad = await deps.nomadSubscriptionOf(companyId);
+    const existing = await store.findReferralCodeOfCompany(companyId);
+    if (!existing) {
+      if (!nomad || !ACTIVE_SUB.includes(nomad.status)) return null;
+      const account = (await deps.account(userId).catch(() => null)) || {};
+      const identity = await deps.identityOf(companyId).catch(() => null);
+      await ensureReferralCode({ companyId, userId, firstName: firstNameOf(account.fullName), identityKey: identity?.key || null, ipHash: deps.ipOf ? sha(deps.ipOf(req) || '') : null });
+    } else if (deps.ipOf && req) {
+      await ensureReferralCode({ companyId, userId, firstName: existing.referrerFirstName, ipHash: sha(deps.ipOf(req) || '') });
+    }
+    const view = await referralView(companyId);
+    if (view && (!nomad || !ACTIVE_SUB.includes(nomad.status)) && !view.closed) { view.closed = true; view.closedReason = 'not_subscribed'; }
+    return view;
+  }
+
+  function redemptionView(r) {
+    if (!r || r.status === 'activating') return null;
+    const end = r.trialEndsAt ? new Date(r.trialEndsAt).getTime() : null;
+    return {
+      code: r.code, channel: r.channel, country: r.country, status: r.status, activatedAt: iso(r.activatedAt), trialEndsAt: iso(r.trialEndsAt),
+      cardAdded: Boolean(r.cardAddedAt), cardAddedAt: iso(r.cardAddedAt),
+      reminderDue: r.status === 'trialing' && !r.cardAddedAt && end != null && end - now() <= 3 * 24 * 3600 * 1000 && end > now(),
+      phoneNumber: r.phoneNumber || null, currency: r.currency || null, priceCents: r.priceCents ?? null,
+    };
+  }
+
+  async function me({ companyId, userId, req }) {
+    const redemption = await store.findRedemption({ companyId: String(companyId) });
+    const savedCode = await store.getSavedCode(companyId);
+    let eligible = true; let ineligibleReason = null;
+    if (redemption && redemption.status !== 'activating') { eligible = false; ineligibleReason = 'ALREADY_USED'; }
+    else if (!isOpen()) { eligible = false; ineligibleReason = 'CLOSED'; }
+    else {
+      const nomad = await deps.nomadSubscriptionOf(companyId).catch(() => null);
+      if (nomad && ACTIVE_SUB.includes(nomad.status)) { eligible = false; ineligibleReason = 'SUBSCRIBED'; }
+      else {
+        const identity = await deps.identityOf(companyId).catch(() => null);
+        if (identity?.key && (await alreadyServed({ companyId, identityKey: identity.key }))) { eligible = false; ineligibleReason = 'ALREADY_USED'; }
+      }
+    }
+    return {
+      offer: offerStatus({ env, now: now() }),
+      savedCode,
+      savedCodeCheck: savedCode ? await checkCode(savedCode) : null,
+      eligible,
+      ineligibleReason,
+      redemption: redemptionView(redemption),
+      referral: await myReferral({ companyId, userId, req }).catch(() => null),
+    };
+  }
+
+  // ---- Carte ----------------------------------------------------------------------------------------------------------------
+  async function currentTrial(companyId) {
+    const r = await store.findRedemption({ companyId: String(companyId) });
+    if (!r || r.status === 'activating' || !r.subscriptionId) throw new LaunchError('LAUNCH_REDEMPTION_NOT_FOUND', 404);
+    return r;
+  }
+
+  async function cardSetup({ companyId, locale }) {
+    const r = await currentTrial(companyId);
+    if (r.status !== 'trialing') throw new LaunchError('LAUNCH_CARD_NOT_NEEDED', 409);
+    // Checkout intégré en mode `setup` (doc Stripe « Set up future payments ») : aucun montant, aucun code promo ; la carte est
+    // rattachée au client Stripe du mois offert, puis posée comme moyen de paiement par défaut (confirm / webhook).
+    const session = await deps.stripe.checkout.sessions.create({
+      mode: 'setup',
+      ui_mode: deps.embeddedUiMode || 'embedded_page',
+      customer: r.stripeCustomerId,
+      currency: String(r.currency || 'eur').toLowerCase(),
+      payment_method_types: ['card'],
+      redirect_on_completion: 'never',
+      ...(locale ? { locale } : {}),
+      metadata: { [LAUNCH_METADATA_KEY]: LAUNCH_OFFER_ID, redemptionId: r.id, companyId: String(companyId), subscriptionId: r.subscriptionId },
+      setup_intent_data: { metadata: { [LAUNCH_METADATA_KEY]: LAUNCH_OFFER_ID, redemptionId: r.id, subscriptionId: r.subscriptionId } },
+    });
+    return { clientSecret: session.client_secret, sessionId: session.id, uiMode: 'embedded' };
+  }
+
+  /** Session `setup` terminée -> carte par défaut de l'abonnement et du client. Idempotent (confirm du navigateur + webhook). */
+  async function applySetupSession(session, { companyId = null } = {}) {
+    if (session?.mode !== 'setup' || session?.metadata?.[LAUNCH_METADATA_KEY] !== LAUNCH_OFFER_ID) return { applied: false, reason: 'not_launch' };
+    const r = await store.findRedemption({ subscriptionId: String(session.metadata.subscriptionId || '') });
+    if (!r || String(r.id) !== String(session.metadata.redemptionId)) return { applied: false, reason: 'unknown_redemption' };
+    if (companyId && String(r.companyId) !== String(companyId)) throw new LaunchError('forbidden', 403);
+    if (customerIdOf(session.customer) && customerIdOf(session.customer) !== r.stripeCustomerId) return { applied: false, reason: 'customer_mismatch' };
+    if (session.status !== 'complete') throw new LaunchError('LAUNCH_CARD_NOT_COMPLETED', 402);
+    const si = typeof session.setup_intent === 'object' && session.setup_intent ? session.setup_intent : await deps.stripe.setupIntents.retrieve(session.setup_intent);
+    const pm = customerIdOf(si?.payment_method);
+    if (!pm) throw new LaunchError('LAUNCH_CARD_NOT_COMPLETED', 402);
+    await deps.stripe.subscriptions.update(r.subscriptionId, { default_payment_method: pm });
+    await deps.stripe.customers.update(r.stripeCustomerId, { invoice_settings: { default_payment_method: pm } });
+    const at = r.cardAddedAt ? new Date(r.cardAddedAt) : new Date(now());
+    let fingerprint = null;
+    try { fingerprint = (await deps.stripe.paymentMethods.retrieve(pm))?.card?.fingerprint || null; } catch { fingerprint = null; }
+    await store.updateRedemption(r.id, { cardAddedAt: at, ...(fingerprint ? { cardFingerprint: fingerprint } : {}) });
+    if (fingerprint) {
+      const same = (await store.listRedemptions({ cardFingerprint: fingerprint })).filter((x) => x.id !== r.id);
+      if (same.length) {
+        await store.addRedemptionFlags(r.id, ['same_card']);
+        for (const x of same) await store.addRedemptionFlags(x.id, ['same_card']);
+      }
+    }
+    return { applied: true, cardAdded: true, cardAddedAt: iso(at), trialEndsAt: iso(r.trialEndsAt) };
+  }
+
+  async function cardConfirm({ companyId, sessionId }) {
+    if (!sessionId) throw new LaunchError('LAUNCH_CARD_NOT_COMPLETED', 400);
+    const session = await deps.stripe.checkout.sessions.retrieve(String(sessionId), { expand: ['setup_intent'] });
+    const out = await applySetupSession(session, { companyId });
+    if (!out.applied) throw new LaunchError('LAUNCH_REDEMPTION_NOT_FOUND', 404);
+    return { cardAdded: true, cardAddedAt: out.cardAddedAt, trialEndsAt: out.trialEndsAt };
+  }
+
+  // ---- Parrain -------------------------------------------------------------------------------------------------------------
+  /** Crédit d'un mois au parrain pour CE filleul : une seule fois (index unique), 3 au plus par code. */
+  async function grantReferralCredit(redemption) {
+    if (!redemption?.referrerCode) return { status: 'none' };
+    const ins = await store.insertCredit({
+      redemptionId: String(redemption.id), referrerCode: redemption.referrerCode, referrerCompanyId: redemption.referrerCompanyId,
+      refereeCompanyId: redemption.companyId, status: 'pending',
+    });
+    const credit = await store.findCredit({ redemptionId: String(redemption.id) });
+    if (!ins.ok && credit?.status !== 'pending') return { status: credit?.status || 'unknown', idempotent: true };
+    return settleCredit(credit, redemption);
+  }
+
+  async function settleCredit(credit, redemption) {
+    if ((redemption.flags || []).length && credit.reason !== 'admin_granted') {
+      await store.updateCredit(credit.id, { status: 'suspended', reason: `flags:${redemption.flags.join(',')}` }, { status: 'pending' });
+      return { status: 'suspended' };
+    }
+    const ref = await deps.referrerSubscription(redemption.referrerCompanyId);
+    if (!ref || !ACTIVE_SUB.includes(ref.status) || ref.cancelAtPeriodEnd || !ref.customerId) {
+      await store.updateCredit(credit.id, { status: 'skipped', reason: 'referrer_stopped' }, { status: 'pending' });
+      return { status: 'skipped', reason: 'referrer_stopped' };
+    }
+    if (!credit.counted) {
+      // Prise du compteur « 3 mois » réservée à un seul traitement (webhook rejoué, tâche horaire en parallèle).
+      if (!(await store.updateCredit(credit.id, { counted: true }, { counted: false, status: 'pending' }))) return { status: 'pending', busy: true };
+      if (!(await store.takeCreditSlot(redemption.referrerCode, MAX_REFERRAL_MONTHS))) {
+        await store.updateCredit(credit.id, { status: 'skipped', reason: 'max_months', counted: false }, { status: 'pending' });
+        return { status: 'skipped', reason: 'max_months' };
+      }
+    }
+    const currency = String(ref.currency || 'eur').toLowerCase();
+    let amount;
+    try {
+      amount = await deps.monthAmount({ priceId: ref.priceId, currency });
+      if (!Number.isFinite(amount) || amount <= 0) throw new Error('month amount unknown');
+      const tx = await deps.stripe.customers.createBalanceTransaction(ref.customerId, {
+        amount: -amount, currency,
+        description: 'HARX Nomad : 1 mois offert (parrainage)',
+        metadata: { [LAUNCH_METADATA_KEY]: LAUNCH_OFFER_ID, redemptionId: String(redemption.id), refereeCompanyId: String(redemption.companyId) },
+      }, { idempotencyKey: `harx-referral-credit-${redemption.id}` });
+      await store.updateCredit(credit.id, { status: 'granted', amount, currency: currency.toUpperCase(), stripeCustomerId: ref.customerId, balanceTransactionId: tx?.id || null, grantedAt: new Date(now()), lastError: null });
+      log(`parrain ${redemption.referrerCompanyId} crédité d'un mois (${amount} ${currency}) pour le filleul ${redemption.companyId}`);
+      return { status: 'granted', amount, currency };
+    } catch (e) {
+      // Place du compteur rendue ; réessayé par la tâche horaire (même clé d'idempotence : jamais deux crédits).
+      await store.releaseCreditSlot(redemption.referrerCode);
+      await store.updateCredit(credit.id, { counted: false, lastError: String(e?.message || e).slice(0, 300) });
+      warn(`crédit parrain ${credit.id} en échec, réessayé :`, e?.message || e);
+      return { status: 'pending', error: true };
+    }
+  }
+
+  async function revertReferralCredit(redemption, reason) {
+    const credit = await store.findCredit({ redemptionId: String(redemption.id) });
+    if (!credit || credit.status === 'reverted' || credit.status === 'skipped') return { status: credit?.status || 'none' };
+    if (credit.status === 'granted') {
+      const tx = await deps.stripe.customers.createBalanceTransaction(credit.stripeCustomerId, {
+        amount: credit.amount, currency: String(credit.currency).toLowerCase(),
+        description: 'HARX Nomad : mois de parrainage annulé (remboursement ou contestation du filleul)',
+        metadata: { [LAUNCH_METADATA_KEY]: LAUNCH_OFFER_ID, redemptionId: String(redemption.id), reason },
+      }, { idempotencyKey: `harx-referral-revert-${redemption.id}` });
+      if (await store.updateCredit(credit.id, { status: 'reverted', reason, revertTransactionId: tx?.id || null, revertedAt: new Date(now()) }, { status: 'granted' })) {
+        await store.releaseCreditSlot(redemption.referrerCode);
+      }
+      return { status: 'reverted' };
+    }
+    if (credit.counted) await store.releaseCreditSlot(redemption.referrerCode);
+    await store.updateCredit(credit.id, { status: 'reverted', reason, revertedAt: new Date(now()), counted: false });
+    return { status: 'reverted' };
+  }
+
+  // ---- Webhooks Stripe ------------------------------------------------------------------------------------------------------
+  async function onInvoicePaid(invoice) {
+    if (!(Number(invoice?.amount_paid) > 0)) return { handled: false };
+    const subId = subIdOfInvoice(invoice);
+    let r = subId ? await store.findRedemption({ subscriptionId: String(subId) }) : null;
+    if (!r && metaOfInvoice(invoice)?.[LAUNCH_METADATA_KEY] === LAUNCH_OFFER_ID && metaOfInvoice(invoice).redemptionId) {
+      r = await store.findRedemption({ subscriptionId: String(subId || '') });
+    }
+    if (!r || r.status === 'activating') return { handled: false };
+    // Premier vrai paiement : une seule fois (condition atomique sur firstPaidAt).
+    const first = await store.updateRedemption(r.id, { status: 'paid', firstPaidInvoiceId: invoice.id || null, firstPaidAt: new Date(now()) }, { firstPaidAt: null });
+    if (!first) return { handled: true, first: false };
+    const fresh = await store.findRedemption({ subscriptionId: String(r.subscriptionId) });
+    const credit = await grantReferralCredit(fresh);
+    return { handled: true, first: true, credit };
+  }
+
+  /** Remboursement ou contestation d'un paiement du filleul sous 30 jours après son premier paiement : crédit du parrain annulé. */
+  async function onRefundOrDispute(obj, kind) {
+    let customer = customerIdOf(obj?.customer) || customerIdOf(obj?.charge?.customer);
+    if (!customer && typeof obj?.charge === 'string') {
+      try { customer = customerIdOf((await deps.stripe.charges.retrieve(obj.charge))?.customer); } catch { customer = null; }
+    }
+    if (!customer) return { handled: false };
+    const r = await store.findRedemption({ stripeCustomerId: String(customer) });
+    if (!r?.firstPaidAt) return { handled: false };
+    if (now() - new Date(r.firstPaidAt).getTime() > REFERRAL_CLAWBACK_MS) return { handled: false, reason: 'after_30_days' };
+    await store.updateRedemption(r.id, { refundedAt: new Date(now()) });
+    await store.addRedemptionFlags(r.id, [kind]);
+    return { handled: true, credit: await revertReferralCredit(r, kind) };
+  }
+
+  async function onSubscriptionDeleted(sub) {
+    const r = sub?.id ? await store.findRedemption({ subscriptionId: String(sub.id) }) : null;
+    if (!r) return { handled: false };
+    if (r.status === 'trialing' && !r.firstPaidAt) {
+      // Fin du mois offert sans carte : abonnement arrêté (Stripe), numéro retiré par le cycle NOMAD existant, puis gardé 30 jours en
+      // réserve (jamais proposé) et jamais redonné à cette personne vérifiée.
+      await store.updateRedemption(r.id, { status: 'stopped', stoppedAt: new Date(now()) }, { status: 'trialing' });
+      const until = new Date(now() + NUMBER_RESERVE_MS);
+      const numbers = new Set([r.phoneNumber, ...((await deps.linesOf(r.companyId).catch(() => [])) || []).map((l) => l.phoneNumber)].filter(Boolean));
+      for (const phoneNumber of numbers) await store.addReserve({ phoneNumber, until, identityKey: r.identityKey, companyId: r.companyId });
+      log(`mois offert arrêté sans carte : société ${r.companyId}, numéro(s) ${[...numbers].join(', ')} en réserve jusqu'au ${until.toISOString()}`);
+      return { handled: true, stopped: true, reserved: [...numbers] };
+    }
+    return { handled: true, stopped: false };
+  }
+
+  /** Carte ajoutée par un autre chemin (portail client Stripe) : relevée sur l'abonnement. */
+  async function onSubscriptionUpdated(sub) {
+    if (!sub?.id || !sub.default_payment_method) return { handled: false };
+    const r = await store.findRedemption({ subscriptionId: String(sub.id) });
+    if (!r || r.cardAddedAt) return { handled: false };
+    await store.updateRedemption(r.id, { cardAddedAt: new Date(now()) }, { cardAddedAt: null });
+    return { handled: true };
+  }
+
+  // ---- E-mails ---------------------------------------------------------------------------------------------------------------
+  async function sendWelcome(redemptionId) {
+    const r = await store.findRedemptionById(redemptionId);
+    if (!r || !(await store.claimWelcome(r.id, now()))) return false;
+    const code = (await store.findReferralCodeOfCompany(r.companyId).catch(() => null))?.code
+      || (await ensureReferralCode({ companyId: r.companyId, userId: r.userId, firstName: r.firstName, identityKey: r.identityKey }).catch(() => null))?.code || null;
+    return deps.sendEmail('welcome', { ...r, referralCode: code }).catch((e) => { warn('e-mail 1 en échec :', e?.message || e); return false; });
+  }
+
+  async function sendReminder(r) {
+    if (!r || r.status !== 'trialing' || r.cardAddedAt) return false;
+    if (deps.hasCard && (await deps.hasCard(r.stripeCustomerId).catch(() => false))) {
+      await store.updateRedemption(r.id, { cardAddedAt: new Date(now()) }, { cardAddedAt: null });
+      return false;
+    }
+    if (!(await store.claimReminder(r.id, now()))) return false;
+    return deps.sendEmail('reminder', r).catch((e) => { warn('e-mail J-3 en échec :', e?.message || e); return false; });
+  }
+
+  async function onTrialWillEnd(sub) {
+    const r = sub?.id ? await store.findRedemption({ subscriptionId: String(sub.id) }) : null;
+    return { handled: Boolean(r), sent: r ? await sendReminder(r) : false };
+  }
+
+  /** Tâche horaire : rappels J-3, crédits parrains en attente, codes parrains des abonnés NOMAD actifs. */
+  async function runJobs() {
+    const out = { reminders: 0, credits: 0, referralCodes: 0 };
+    for (const r of (await store.dueReminders(now())) || []) if (await sendReminder(r)) out.reminders += 1;
+    for (const c of (await store.listCredits({ status: 'pending' })) || []) {
+      const r = (await store.listRedemptions({ referrerCode: c.referrerCode })).find((x) => x.id === c.redemptionId);
+      if (r) { const s = await settleCredit(c, r); if (s.status === 'granted') out.credits += 1; }
+    }
+    for (const o of (await deps.activeNomadOwners().catch(() => [])) || []) {
+      if (await store.findReferralCodeOfCompany(o.companyId)) continue;
+      try {
+        await ensureReferralCode({ companyId: o.companyId, userId: o.userId, firstName: firstNameOf(o.fullName) });
+        out.referralCodes += 1;
+      } catch (e) { warn(`code parrain de ${o.companyId} non créé :`, e?.message || e); }
+    }
+    return out;
+  }
+
+  // ---- Administration ---------------------------------------------------------------------------------------------------------
+  const tally = (rows) => ({
+    signedUp: rows.length,
+    identityVerified: rows.length,
+    cardAdded: rows.filter((r) => r.cardAddedAt).length,
+    paying: rows.filter((r) => r.status === 'paid').length,
+    stoppedWithoutCard: rows.filter((r) => r.status === 'stopped' && !r.firstPaidAt).length,
+  });
+
+  async function adminSummary({ filter = 'all' } = {}) {
+    const reds = (await store.listRedemptions({})).filter((r) => r.status !== 'activating');
+    const pools = (await store.listPools()).map((p) => ({ ...p, label: LAUNCH_POOLS[p.pool]?.label || p.pool }));
+    const open = isOpen();
+    const codes = (await store.listCodes()).map((c) => {
+      const rows = reds.filter((r) => r.code === c.code);
+      const pool = pools.find((p) => p.pool === c.pool);
+      const used = c.kind === 'channel' ? (pool?.used ?? rows.length) : rows.length;
+      const cap = c.kind === 'channel' ? (pool?.cap ?? null) : MAX_REFERRALS_PER_CODE;
+      return { code: c.code, kind: c.kind, channel: c.channel, country: c.country, referrerFirstName: c.referrerFirstName || null, used, cap, ...tally(rows), open: open && c.active !== false && (cap == null || used < cap) };
+    }).filter((c) => (filter === 'open' ? c.open : filter === 'closed' ? !c.open : true));
+    const channels = Object.entries(CHANNEL_LABELS).map(([channel, label]) => ({ channel, label, ...tally(reds.filter((r) => r.channel === channel)) }));
+    const countries = ['FR', 'US', 'GB', 'CA'].map((country) => ({ country, ...tally(reds.filter((r) => r.country === country)) }));
+    const cap = Object.values(LAUNCH_POOLS).reduce((a, p) => a + p.cap, 0);
+    return { offer: offerStatus({ env, now: now() }), totals: { cap, used: pools.reduce((a, p) => a + p.used, 0), ...tally(reds) }, pools, codes, channels, countries };
+  }
+
+  async function adminReferrers() {
+    const reds = (await store.listRedemptions({})).filter((r) => r.status !== 'activating' && r.referrerCode);
+    const credits = await store.listCredits({});
+    const codes = (await store.listCodes()).filter((c) => c.kind === 'referral');
+    return {
+      referrers: codes.map((c) => {
+        const mine = reds.filter((r) => r.referrerCode === c.code);
+        const cr = credits.filter((x) => x.referrerCode === c.code);
+        return {
+          referrerUserId: c.referrerUserId, referrerCompanyId: c.referrerCompanyId, firstName: c.referrerFirstName, code: c.code,
+          referrals: mine.length, maxReferrals: MAX_REFERRALS_PER_CODE, paying: mine.filter((r) => r.status === 'paid').length,
+          monthsEarned: cr.filter((x) => x.status === 'granted').length, maxMonths: MAX_REFERRAL_MONTHS,
+          credits: cr.map((x) => ({ id: x.id, status: x.status, reason: x.reason || null, amount: x.amount ?? null, currency: x.currency || null, at: iso(x.grantedAt || x.revertedAt || x.updatedAt) })),
+        };
+      }),
+    };
+  }
+
+  async function adminToReview() {
+    const reds = (await store.listRedemptions({})).filter((r) => (r.flags || []).length);
+    const credits = await store.listCredits({ status: 'suspended' });
+    return {
+      items: [
+        ...reds.map((r) => ({ kind: 'redemption', id: r.id, code: r.code, companyId: r.companyId, flags: r.flags, at: iso(r.activatedAt) })),
+        ...credits.map((c) => ({ kind: 'credit', id: c.id, code: c.referrerCode, companyId: c.refereeCompanyId, flags: [c.reason], at: iso(c.updatedAt) })),
+      ],
+    };
+  }
+
+  async function adminDecideCredit(creditId, decision) {
+    const credit = (await store.listCredits({ status: 'suspended' })).find((c) => c.id === String(creditId));
+    if (!credit) throw new LaunchError('CREDIT_NOT_FOUND', 404);
+    if (decision === 'reject') {
+      await store.updateCredit(credit.id, { status: 'skipped', reason: 'admin_rejected' }, { status: 'suspended' });
+      return { status: 'skipped' };
+    }
+    if (decision !== 'grant') throw new LaunchError('INVALID_DECISION', 400);
+    const r = (await store.listRedemptions({ referrerCode: credit.referrerCode })).find((x) => x.id === credit.redemptionId);
+    await store.updateCredit(credit.id, { status: 'pending', reason: 'admin_granted' }, { status: 'suspended' });
+    return settleCredit({ ...credit, status: 'pending', reason: 'admin_granted' }, r);
+  }
+
+  return {
+    isOpen, checkCode, saveCode, activate, me, myReferral, ensureReferralCode, cardSetup, cardConfirm, applySetupSession,
+    grantReferralCredit, revertReferralCredit, onInvoicePaid, onRefundOrDispute, onSubscriptionDeleted, onSubscriptionUpdated,
+    onTrialWillEnd, sendReminder, sendWelcome, runJobs, adminSummary, adminReferrers, adminToReview, adminDecideCredit,
+  };
+}
+
+export { PassThrough };
+export { CHANNEL_CODES };

@@ -63,6 +63,9 @@ import { nomadTravelerRoutes } from './src/routes/nomadTraveler.js';
 import { expireTravelers, ensureTravelerPlan } from './src/services/nomadTraveler.js';
 import { startTrialCallJobs } from './src/services/trialCall/jobs.js';
 import { runNomadNumberLifecycle } from './src/services/nomadNumberLifecycle.js';
+import { createLaunchOfferRoutes } from './src/routes/launchOffer.js';
+import { launchOfferService } from './src/services/launchOffer/index.js';
+import { createMongoStore as createLaunchStore } from './src/services/launchOffer/store.js';
 import { mongoTrialStore } from './src/services/trialCall/store.js';
 
 const app = express();
@@ -239,6 +242,8 @@ app.use('/api/nomad-app', nomadAppLinkRoutes);
 app.use('/api/sms', smsRoutes);
 // NOMAD Traveler (26/11/2026) : offre, pièces de voyage, numéros US/CA/UK/FR, paiement unique.
 app.use('/api/nomad/traveler', nomadTravelerRoutes);
+// Opération « 1 mois offert » + parrainage (01/12/2026, NOMAD_LAUNCH_OFFER=2026-12, fin en dur le 31/12/2026 23:59 Paris).
+app.use('/api/nomad/launch-offer', createLaunchOfferRoutes({ service: launchOfferService }));
 
 // HARX WhatsApp AI Assistant : webhook Meta + liaison de compte + administration du support (voir docs/WHATSAPP_AI_ASSISTANT.md).
 app.use('/api/whatsapp', whatsappModule.router);
@@ -331,6 +336,15 @@ setInterval(() => {
     console.warn('[nomad-numero-cron]', err.message);
   });
 }, RETRACTION_CRON_MS);
+
+// Opération « 1 mois offert » : codes et réserves créés au démarrage (idempotent) ; toutes les heures : rappels J-3 (comptes sans carte),
+// crédits parrains en attente, codes parrains des abonnés NOMAD actifs.
+setTimeout(() => { if (mongoose.connection.readyState === 1) createLaunchStore().then((s) => s.ensureSeed()).catch((e) => console.warn('[mois-offert] codes :', e?.message || e)); }, 25 * 1000);
+setInterval(() => {
+  if (mongoose.connection.readyState !== 1) return;
+  launchOfferService().then((s) => s.runJobs()).then((r) => { if (r.reminders || r.credits || r.referralCodes) console.log('[mois-offert] passage :', JSON.stringify(r)); })
+    .catch((err) => console.warn('[mois-offert-cron]', err?.message || err));
+}, 60 * 60 * 1000);
 
 // NOMAD Traveler : résiliation automatique au 21e jour (numéro rendu au fournisseur, minutes restantes perdues). Idempotent, toutes les 15 min ;
 // TRAVELER_EXPIRY_DRY_RUN=true : journalise sans rien modifier. Forfait local Traveler créé au démarrage (idempotent).
