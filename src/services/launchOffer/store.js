@@ -32,14 +32,17 @@ export async function createMongoStore() {
     },
     findReferralCodeOfCompany: async (companyId) => withId(await LaunchCode.findOne({ kind: 'referral', referrerCompanyId: String(companyId) }).lean()),
     updateCode: async (code, set) => { await LaunchCode.updateOne({ code }, { $set: set }); },
-    takeCodeSlot: async (code, cap) => Boolean(await LaunchCode.findOneAndUpdate({ code, active: true, used: { $lt: cap } }, { $inc: { used: 1 } })),
+    /** `cap` null : compteur sans plafond (codes parrains depuis le 03/12/2026), refusé seulement si le code est désactivé. */
+    takeCodeSlot: async (code, cap = null) => Boolean(await LaunchCode.findOneAndUpdate({ code, active: true, ...(cap == null ? {} : { used: { $lt: cap } }) }, { $inc: { used: 1 } })),
     releaseCodeSlot: async (code) => { await LaunchCode.updateOne({ code, used: { $gt: 0 } }, { $inc: { used: -1 } }); },
     takeCreditSlot: async (code, max) => Boolean(await LaunchCode.findOneAndUpdate({ code, creditsGranted: { $lt: max } }, { $inc: { creditsGranted: 1 } })),
     releaseCreditSlot: async (code) => { await LaunchCode.updateOne({ code, creditsGranted: { $gt: 0 } }, { $inc: { creditsGranted: -1 } }); },
+    /** Réserve sans plafond (`cap` null, préparé pour la décision en attente sur les plafonds) : place toujours prise. */
     async takePool(pool) {
       const p = await LaunchPool.findById(pool).lean();
       if (!p) return false;
-      return Boolean(await LaunchPool.findOneAndUpdate({ _id: pool, used: { $lt: p.cap } }, { $inc: { used: 1 } }));
+      const cond = p.cap == null ? { $or: [{ cap: null }, { cap: { $exists: false } }] } : { used: { $lt: p.cap } };
+      return Boolean(await LaunchPool.findOneAndUpdate({ _id: pool, ...cond }, { $inc: { used: 1 } }));
     },
     releasePool: async (pool) => { await LaunchPool.updateOne({ _id: pool, used: { $gt: 0 } }, { $inc: { used: -1 } }); },
     listPools: async () => (await LaunchPool.find({}).lean()).map((p) => ({ pool: p._id, cap: p.cap, used: p.used })),

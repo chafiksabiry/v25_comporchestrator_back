@@ -34,11 +34,11 @@ export function createMemoryStore() {
     },
     async findReferralCodeOfCompany(companyId) { return copy([...codes.values()].find((c) => c.kind === 'referral' && c.referrerCompanyId === String(companyId))); },
     async updateCode(code, set) { Object.assign(codes.get(code), set); },
-    async takeCodeSlot(code, cap) { await tick(); const c = codes.get(code); if (!c || c.active === false || c.used >= cap) return false; c.used += 1; return true; },
+    async takeCodeSlot(code, cap = null) { await tick(); const c = codes.get(code); if (!c || c.active === false || (cap != null && c.used >= cap)) return false; c.used += 1; return true; },
     async releaseCodeSlot(code) { const c = codes.get(code); if (c && c.used > 0) c.used -= 1; },
     async takeCreditSlot(code, max) { await tick(); const c = codes.get(code); if (!c || (c.creditsGranted || 0) >= max) return false; c.creditsGranted = (c.creditsGranted || 0) + 1; return true; },
     async releaseCreditSlot(code) { const c = codes.get(code); if (c && c.creditsGranted > 0) c.creditsGranted -= 1; },
-    async takePool(pool) { await tick(); const p = pools.get(pool); if (!p || p.used >= p.cap) return false; p.used += 1; return true; },
+    async takePool(pool) { await tick(); const p = pools.get(pool); if (!p || (p.cap != null && p.used >= p.cap)) return false; p.used += 1; return true; },
     async releasePool(pool) { const p = pools.get(pool); if (p && p.used > 0) p.used -= 1; },
     async listPools() { return [...pools.values()].map(copy); },
     async insertRedemption(doc) {

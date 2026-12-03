@@ -1,23 +1,26 @@
 import crypto from 'crypto';
 import {
   CHANNEL_CODES, CHANNEL_LABELS, ERR, LAUNCH_METADATA_KEY, LAUNCH_OFFER_END, LAUNCH_OFFER_ID, LAUNCH_POOLS, MAX_REFERRAL_MONTHS,
-  MAX_REFERRALS_PER_CODE, NUMBER_RESERVE_MS, REASON_OF, REFERRAL_CHANNEL_BY_COUNTRY, REFERRAL_CLAWBACK_MS, REFERRAL_POOL_BY_COUNTRY,
-  STATUS_OF, addOneCalendarMonth, errorBody, firstNameOf, launchOfferOpen, normCountry, normalizeCode, offerStatus, randomReferralCode,
-  referralCodeBase, referralCodeCandidate,
+  NUMBER_RESERVE_MS, REASON_OF, REFERRAL_CHANNEL_BY_COUNTRY, REFERRAL_CLAWBACK_MS, REFERRAL_POOL_BY_COUNTRY,
+  STATUS_OF, addOneCalendarMonth, errorBody, firstNameOf, launchOfferOpen, normCountry, normalizeCode, offerStatus, poolHasRoom,
+  randomReferralCode, referralCodeBase, referralCodeCandidate, totalCap,
 } from './config.js';
+import { sameNumberZone } from '../../utils/numberZone.js';
 
 /**
  * Service de l'opération « 1 mois offert » + parrainage (NOTE.md §2 à §7, décisions du 01/12/2026). Toutes les dépendances
  * (base, Stripe, gardes NOMAD existantes, achat du numéro, e-mails) sont injectées : les tests tournent sans base ni Stripe.
  *
  * Règles :
- *  - place prise à l'ACTIVATION (jamais à la saisie) : réserve du code (5 filleuls par code parrain) puis réserve du pays / du canal ;
- *    toute prise est rendue si une étape suivante échoue (Stripe, enregistrement) ;
+ *  - place prise à l'ACTIVATION (jamais à la saisie) : réserve du pays / du canal (un code parrain n'a plus de limite de filleuls,
+ *    décision du 03/12/2026 ; son compteur `used` reste tenu pour le suivi) ; toute prise est rendue si une étape suivante échoue ;
+ *  - numéro attribué seulement dans un pays de résidence ou de nationalité VÉRIFIÉ, même règle pour FR, US, GB et CA (03/12/2026) ;
  *  - une fois par personne vérifiée (empreinte du document, index unique) et par société ; jamais pour un ancien abonné NOMAD ;
  *  - pays du code = pays du numéro choisi (codes de canal) ; codes parrains valables dans les 4 pays NOMAD, réserve du pays ;
  *  - abonnement Stripe créé côté serveur, sans Checkout : trial_end = activation + 1 mois calendaire, arrêt sans carte ;
  *  - parrain : 1 mois (solde client Stripe, sa devise) au PREMIER paiement > 0 de chaque filleul, 3 au plus, idempotent ; rien si le
- *    parrain a arrêté ; annulé si remboursement / contestation du filleul sous 30 jours ; suspendu si un signal de fraude existe.
+ *    parrain a arrêté ; annulé si remboursement / contestation du filleul sous 30 jours ; suspendu si un signal de fraude existe ;
+ *  - code parrain créé dès l'activation réussie (03/12/2026), en plus de l'ouverture de la carte et de la tâche horaire.
  */
 export class LaunchError extends Error {
   constructor(code, status, extra = {}) {
@@ -64,14 +67,14 @@ export function createLaunchOfferService(deps) {
     if (!doc) return { code, error: ERR.UNKNOWN };
     if (doc.active === false) return { code, doc, error: ERR.EXPIRED };
     if (doc.kind === 'referral') {
-      if ((doc.used || 0) >= MAX_REFERRALS_PER_CODE) return { code, doc, error: ERR.FULL };
+      // Aucune limite de filleuls par code (03/12/2026) : « complet » seulement si toutes les réserves des pays sont prises.
       const pools = await store.listPools();
-      const anyRoom = pools.some((p) => Object.values(REFERRAL_POOL_BY_COUNTRY).includes(p.pool) && p.used < p.cap);
+      const anyRoom = pools.some((p) => Object.values(REFERRAL_POOL_BY_COUNTRY).includes(p.pool) && poolHasRoom(p));
       if (!anyRoom) return { code, doc, error: ERR.FULL };
       return { code, doc };
     }
     const pool = (await store.listPools()).find((p) => p.pool === doc.pool);
-    if (!pool || pool.used >= pool.cap) return { code, doc, error: ERR.FULL };
+    if (!poolHasRoom(pool)) return { code, doc, error: ERR.FULL };
     return { code, doc };
   }
 
@@ -151,6 +154,19 @@ export function createLaunchOfferService(deps) {
       if (!pool) throw refuse(ERR.COUNTRY, { codeCountry: null, chosenCountry: country });
       if (String(codeDoc.referrerCompanyId) === companyId) throw refuse(ERR.ALREADY_USED);
     }
+    // Pays du numéro = pays de résidence ou de nationalité VÉRIFIÉ, même règle pour les 4 pays (FR, US, GB, CA ; zone +1 US/CA
+    // partagée comme partout). Contrôle identique à celui de l'achat du numéro (nomadSoloPayment.buyChosen), fait AVANT toute prise de
+    // place : la garde de paiement applique encore la zone Europe aux sociétés hors NOMAD Solo (FR/GB), ce qui laissait activer un mois
+    // offert avec un numéro FR ou GB qu'on ne pouvait pas attribuer ensuite.
+    let verified;
+    try { verified = await deps.verifiedCountries(companyId); } catch {
+      throw new PassThrough(503, { error: 'Identity verification lookup failed', code: 'IDENTITY_LOOKUP_FAILED', retryable: true });
+    }
+    if (!verified?.verified) throw new PassThrough(409, { error: 'Identity documents are not verified', code: 'IDENTITY_NOT_VERIFIED' });
+    const verifiedCountries = (verified.countries || []).map(normCountry);
+    if (!verifiedCountries.some((c) => sameNumberZone(c, country))) {
+      throw new PassThrough(403, { error: 'Country not allowed', code: 'COUNTRY_NOT_ALLOWED', allowedCountries: verifiedCountries, chosenCountry: country });
+    }
     const gate = await deps.paymentGate(req, { companyId, userId, chosenNumber: body.chosenNumber });
     if (!gate.ok) throw new PassThrough(gate.status, gate.body);
 
@@ -187,7 +203,8 @@ export function createLaunchOfferService(deps) {
     const rollback = async () => { for (const f of undo.reverse()) { try { await f(); } catch (e) { warn('retour arrière incomplet :', e?.message || e); } } };
     try {
       if (codeDoc.kind === 'referral') {
-        if (!(await store.takeCodeSlot(inspected.code, MAX_REFERRALS_PER_CODE))) throw refuse(ERR.FULL);
+        // Compteur de suivi sans plafond (`null`) : refusé seulement si le code a été désactivé.
+        if (!(await store.takeCodeSlot(inspected.code, null))) throw refuse(ERR.EXPIRED);
         undo.push(() => store.releaseCodeSlot(inspected.code));
       }
       if (!(await store.takePool(pool))) throw refuse(ERR.FULL);
@@ -247,12 +264,19 @@ export function createLaunchOfferService(deps) {
       numberPurchase = { status: 'failed', code: 'NUMBER_PURCHASE_FAILED', phoneNumber: chosen.phoneNumber };
     }
     await store.setSavedCode(companyId, userId, null).catch(() => undefined);
-    // Jamais bloquant : e-mail 1 (T15) et code parrain du nouvel abonné.
+    // Code parrain créé TOUT DE SUITE (décision du 03/12/2026) : prénom du compte, personne vérifiée, empreinte IP. Jamais bloquant :
+    // en cas d'échec, l'ouverture de la carte (GET /referral) et la tâche horaire le créent ensuite.
+    let referralCode = null;
+    try {
+      referralCode = (await ensureReferralCode({ companyId, userId, firstName, identityKey, ipHash }))?.code || null;
+    } catch (e) {
+      warn(`code parrain de ${companyId} non créé à l'activation (réessayé plus tard) :`, e?.message || e);
+    }
+    // Jamais bloquant : e-mail 1 (T15), qui reprend le code parrain déjà créé.
     Promise.resolve().then(() => sendWelcome(redemptionId)).catch(() => undefined);
-    Promise.resolve().then(() => ensureReferralCode({ companyId, userId, firstName, identityKey })).catch(() => undefined);
     return {
       activated: true, code: inspected.code, channel, country, trialEndsAt: iso(trialEndsAt), currency: String(plan.currency).toUpperCase(),
-      priceCents, subscriptionStatus: subscription.status || 'trialing', numberPurchase,
+      priceCents, subscriptionStatus: subscription.status || 'trialing', numberPurchase, referralCode,
     };
   }
 
@@ -285,14 +309,15 @@ export function createLaunchOfferService(deps) {
     const reds = (await store.listRedemptions({ referrerCode: doc.code })).filter((r) => r.status !== 'activating');
     const credits = await store.listCredits({ referrerCode: doc.code });
     const count = reds.length;
-    const closedReason = count >= MAX_REFERRALS_PER_CODE ? 'max_referrals' : (!isOpen() ? 'offer_ended' : null);
+    // Plus de limite de filleuls (03/12/2026) : le code ne ferme qu'à la fin de l'opération (ou parrain non abonné, myReferral).
+    const closedReason = !isOpen() ? 'offer_ended' : null;
     return {
       code: doc.code,
       closed: Boolean(closedReason),
       closedReason,
       referrals: reds.map((r) => ({ firstName: r.firstName || null, country: r.country, status: r.status === 'paid' ? 'paying' : r.status === 'stopped' ? 'stopped' : 'signed_up', activatedAt: iso(r.activatedAt) })),
       count,
-      maxReferrals: MAX_REFERRALS_PER_CODE,
+      maxReferrals: null,
       monthsEarned: credits.filter((c) => c.status === 'granted').length,
       maxMonths: MAX_REFERRAL_MONTHS,
       shareUrl: `/nomad/inscription?code=${doc.code}`,
@@ -602,12 +627,13 @@ export function createLaunchOfferService(deps) {
       const rows = reds.filter((r) => r.code === c.code);
       const pool = pools.find((p) => p.pool === c.pool);
       const used = c.kind === 'channel' ? (pool?.used ?? rows.length) : rows.length;
-      const cap = c.kind === 'channel' ? (pool?.cap ?? null) : MAX_REFERRALS_PER_CODE;
+      // Code parrain : aucune limite de filleuls (cap null). Code de canal : plafond de sa réserve (null = sans plafond).
+      const cap = c.kind === 'channel' ? (pool?.cap ?? null) : null;
       return { code: c.code, kind: c.kind, channel: c.channel, country: c.country, referrerFirstName: c.referrerFirstName || null, used, cap, ...tally(rows), open: open && c.active !== false && (cap == null || used < cap) };
     }).filter((c) => (filter === 'open' ? c.open : filter === 'closed' ? !c.open : true));
     const channels = Object.entries(CHANNEL_LABELS).map(([channel, label]) => ({ channel, label, ...tally(reds.filter((r) => r.channel === channel)) }));
     const countries = ['FR', 'US', 'GB', 'CA'].map((country) => ({ country, ...tally(reds.filter((r) => r.country === country)) }));
-    const cap = Object.values(LAUNCH_POOLS).reduce((a, p) => a + p.cap, 0);
+    const cap = totalCap(Object.values(LAUNCH_POOLS));
     return { offer: offerStatus({ env, now: now() }), totals: { cap, used: pools.reduce((a, p) => a + p.used, 0), ...tally(reds) }, pools, codes, channels, countries };
   }
 
@@ -621,7 +647,7 @@ export function createLaunchOfferService(deps) {
         const cr = credits.filter((x) => x.referrerCode === c.code);
         return {
           referrerUserId: c.referrerUserId, referrerCompanyId: c.referrerCompanyId, firstName: c.referrerFirstName, code: c.code,
-          referrals: mine.length, maxReferrals: MAX_REFERRALS_PER_CODE, paying: mine.filter((r) => r.status === 'paid').length,
+          referrals: mine.length, maxReferrals: null, paying: mine.filter((r) => r.status === 'paid').length,
           monthsEarned: cr.filter((x) => x.status === 'granted').length, maxMonths: MAX_REFERRAL_MONTHS,
           credits: cr.map((x) => ({ id: x.id, status: x.status, reason: x.reason || null, amount: x.amount ?? null, currency: x.currency || null, at: iso(x.grantedAt || x.revertedAt || x.updatedAt) })),
         };

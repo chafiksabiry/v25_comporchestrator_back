@@ -32,7 +32,8 @@ codeSchema.index({ referrerCompanyId: 1 }, { unique: true, partialFilterExpressi
 
 const poolSchema = new mongoose.Schema({
   _id: { type: String },
-  cap: { type: Number, required: true },
+  // Recopié de LAUNCH_POOLS (config.js) à chaque démarrage ; null = réserve sans plafond (préparé le 03/12/2026, inutilisé aujourd'hui).
+  cap: { type: Number, default: null },
   used: { type: Number, default: 0 },
 }, { ...opts, collection: 'launch_pools' });
 
