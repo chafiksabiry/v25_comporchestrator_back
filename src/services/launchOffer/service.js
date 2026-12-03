@@ -653,10 +653,81 @@ export function createLaunchOfferService(deps) {
     return settleCredit({ ...credit, status: 'pending', reason: 'admin_granted' }, r);
   }
 
+  // ---- Recette : annulation d'un mois offert de test ---------------------------------------------------------------------------
+  /** Interrupteur de recette (jamais posé en production) : LAUNCH_OFFER_TEST_RESET=1. */
+  const testResetEnabled = () => String(env.LAUNCH_OFFER_TEST_RESET ?? '') === '1';
+  /** Clé Stripe live (sk_live_ / rk_live_) : l'annulation de test est toujours refusée. */
+  const stripeIsLive = () => (deps.stripeIsLive ? Boolean(deps.stripeIsLive()) : /^(sk|rk)_live_/.test(String(env.STRIPE_SECRET_KEY || '')));
+
+  /** GET /admin/redemptions : activations (id, code, société, date, statut), les plus récentes d'abord. */
+  async function adminRedemptions() {
+    const reds = (await store.listRedemptions({})).filter((r) => r.status !== 'activating');
+    const names = deps.companyNames ? await deps.companyNames([...new Set(reds.map((r) => String(r.companyId)))]).catch(() => ({})) : {};
+    return {
+      redemptions: reds
+        .map((r) => ({
+          id: r.id, code: r.code, companyId: r.companyId, companyName: names?.[String(r.companyId)] || null, firstName: r.firstName || null,
+          country: r.country, channel: r.channel, phoneNumber: r.phoneNumber || null, status: r.status,
+          activatedAt: iso(r.activatedAt), trialEndsAt: iso(r.trialEndsAt), cardAdded: Boolean(r.cardAddedAt),
+        }))
+        .sort((a, b) => String(b.activatedAt || '').localeCompare(String(a.activatedAt || ''))),
+    };
+  }
+
+  /**
+   * POST /admin/redemptions/:id/cancel-test (recette seulement) : supprime la redemption (place du code et de la réserve rendues,
+   * empreinte d'identité libérée pour une nouvelle activation), arrête l'abonnement Stripe d'essai s'il vit encore (mode test
+   * uniquement), retire la réserve de numéro liée et le crédit parrain éventuel. Jamais avec une clé Stripe live.
+   */
+  async function cancelTestRedemption(id, { adminId = 'admin' } = {}) {
+    if (!testResetEnabled()) throw new LaunchError('NOT_FOUND', 404);
+    if (stripeIsLive()) {
+      warn(`annulation de test refusée (clé Stripe live) : redemption ${id} par admin ${adminId}`);
+      throw new LaunchError('LAUNCH_TEST_RESET_LIVE_REFUSED', 403);
+    }
+    const r = await store.findRedemptionById(String(id));
+    if (!r) throw new LaunchError('LAUNCH_REDEMPTION_NOT_FOUND', 404);
+
+    // 1) Abonnement Stripe d'essai : arrêté s'il vit encore. Échec -> rien n'est supprimé (502), l'admin peut réessayer.
+    let subscriptionCanceled = false;
+    if (r.subscriptionId) {
+      let live = null;
+      try { live = await deps.stripe.subscriptions.retrieve(r.subscriptionId); } catch (e) {
+        if (e?.statusCode !== 404 && e?.code !== 'resource_missing') { warn(`annulation de test ${r.id} : lecture Stripe en échec :`, e?.message || e); throw new LaunchError('LAUNCH_STRIPE_FAILED', 502, { retryable: true }); }
+      }
+      if (live?.livemode === true) throw new LaunchError('LAUNCH_TEST_RESET_LIVE_REFUSED', 403);
+      if (live && !['canceled', 'incomplete_expired'].includes(String(live.status))) {
+        try {
+          const canceled = await deps.stripe.subscriptions.cancel(r.subscriptionId);
+          subscriptionCanceled = true;
+          if (deps.subscriptionEnded) await deps.subscriptionEnded(canceled && canceled.id ? canceled : { ...live, status: 'canceled' }).catch((e) => warn(`annulation de test ${r.id} : abonnement local non mis à jour :`, e?.message || e));
+        } catch (e) {
+          warn(`annulation de test ${r.id} : arrêt Stripe en échec :`, e?.message || e);
+          throw new LaunchError('LAUNCH_STRIPE_FAILED', 502, { retryable: true });
+        }
+      }
+    }
+    // 2) Crédit parrain lié à ce filleul : annulé puis supprimé.
+    const credit = await store.findCredit({ redemptionId: String(r.id) });
+    if (credit) {
+      await revertReferralCredit(r, 'test_reset').catch((e) => warn(`annulation de test ${r.id} : crédit parrain non annulé :`, e?.message || e));
+      await store.deleteCredit(credit.id);
+    }
+    // 3) Réserve(s) de numéro liées à ce mois offert (numéro choisi, ou réservé pour cette société et cette personne).
+    const reservesRemoved = await store.removeReserves({ phoneNumber: r.phoneNumber || null, companyId: String(r.companyId), identityKey: r.identityKey });
+    // 4) Places rendues puis redemption supprimée (l'index unique d'identité / de société est libéré).
+    if (r.pool) await store.releasePool(r.pool);
+    if (r.kind === 'referral' && r.referrerCode) await store.releaseCodeSlot(r.referrerCode);
+    await store.deleteRedemption(r.id);
+    log(`annulation de test effectuée : redemption ${r.id} par admin ${adminId} (société ${r.companyId}, code ${r.code}, abonnement Stripe ${r.subscriptionId || 'aucun'}${subscriptionCanceled ? ' arrêté' : ''})`);
+    return { cancelled: true, id: r.id, code: r.code, companyId: r.companyId, subscriptionCanceled, poolReleased: r.pool || null, reservesRemoved };
+  }
+
   return {
     isOpen, checkCode, saveCode, activate, me, myReferral, ensureReferralCode, cardSetup, cardConfirm, applySetupSession,
     grantReferralCredit, revertReferralCredit, onInvoicePaid, onRefundOrDispute, onSubscriptionDeleted, onSubscriptionUpdated,
     onTrialWillEnd, sendReminder, sendWelcome, runJobs, adminSummary, adminReferrers, adminToReview, adminDecideCredit,
+    adminRedemptions, cancelTestRedemption, testResetEnabled,
   };
 }
 

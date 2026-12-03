@@ -67,6 +67,7 @@ export function createMemoryStore() {
     async findCredit(filter) { return copy([...credits.values()].find((c) => match(c, filter))); },
     async updateCredit(id, set, cond = {}) { await tick(); const c = credits.get(id); if (!c || !match(c, cond)) return false; Object.assign(c, copy(set)); return true; },
     async listCredits(filter = {}) { return [...credits.values()].filter((c) => match(c, filter)).map(copy); },
+    async deleteCredit(id) { credits.delete(id); },
     async getSavedCode(companyId, userId = null) {
       for (const k of savedKeys(companyId, userId)) if (saved.get(k)) return saved.get(k);
       return null;
@@ -85,6 +86,13 @@ export function createMemoryStore() {
       reserves.set(phoneNumber, r);
     },
     async findReserve(phoneNumber) { return reserves.get(phoneNumber) || null; },
+    async removeReserves({ phoneNumber, companyId, identityKey }) {
+      let n = 0;
+      for (const [k, r] of [...reserves.entries()]) {
+        if ((phoneNumber && k === phoneNumber) || (companyId && identityKey && r.companyId === String(companyId) && r.identityKeys.includes(identityKey))) { reserves.delete(k); n += 1; }
+      }
+      return n;
+    },
     async reservedAmong(numbers, now) { return new Set(numbers.filter((n) => reserves.has(n) && new Date(reserves.get(n).until).getTime() > now)); },
   };
   return s;

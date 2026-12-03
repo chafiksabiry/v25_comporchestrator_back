@@ -5,6 +5,7 @@ import { launchEmail } from './emails.js';
 import { callcenterTierFromMetadata, isNomadTier } from '../callcenterTier.js';
 import { currencyForCountry, pickCurrency } from '../currency.js';
 import { clientIp } from '../../integrations/clientIp.js';
+import { config } from '../../config/env.js';
 
 /**
  * Service « 1 mois offert » branché sur la base, Stripe et les gardes NOMAD existantes (checkout/init). Instance unique, créée au
@@ -135,6 +136,15 @@ export async function defaultLaunchDeps() {
       return true;
     },
     ipOf: (req) => (req ? clientIp(req) : ''),
+    // Recette (annulation de test) : jamais avec une clé live ; abonnement local et cycle NOMAD mis à jour comme au webhook.
+    stripeIsLive: () => /^(sk|rk)_live_/.test(String(config.stripeSecretKey || process.env.STRIPE_SECRET_KEY || '')),
+    subscriptionEnded: async (sub) => (await import('../../controllers/subscriptionController.js')).handleStripeSubscriptionDeleted(sub),
+    companyNames: async (ids) => {
+      const valid = ids.filter((id) => mongoose.Types.ObjectId.isValid(String(id))).map((id) => new mongoose.Types.ObjectId(String(id)));
+      if (!valid.length) return {};
+      const rows = await mongoose.connection.db.collection('companies').find({ _id: { $in: valid } }, { projection: { name: 1 } }).toArray();
+      return Object.fromEntries(rows.map((c) => [String(c._id), c.name || null]));
+    },
   };
 }
 
