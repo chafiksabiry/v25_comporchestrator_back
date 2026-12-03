@@ -621,7 +621,7 @@ export function createLaunchOfferService(deps) {
 
   async function adminSummary({ filter = 'all' } = {}) {
     const reds = (await store.listRedemptions({})).filter((r) => r.status !== 'activating');
-    const pools = (await store.listPools()).map((p) => ({ ...p, label: LAUNCH_POOLS[p.pool]?.label || p.pool }));
+    const pools = await poolsView();
     const open = isOpen();
     const codes = (await store.listCodes()).map((c) => {
       const rows = reds.filter((r) => r.code === c.code);
@@ -633,8 +633,47 @@ export function createLaunchOfferService(deps) {
     }).filter((c) => (filter === 'open' ? c.open : filter === 'closed' ? !c.open : true));
     const channels = Object.entries(CHANNEL_LABELS).map(([channel, label]) => ({ channel, label, ...tally(reds.filter((r) => r.channel === channel)) }));
     const countries = ['FR', 'US', 'GB', 'CA'].map((country) => ({ country, ...tally(reds.filter((r) => r.country === country)) }));
-    const cap = totalCap(Object.values(LAUNCH_POOLS));
+    // Plafonds en vigueur (réglés dans l'admin), pas les valeurs par défaut.
+    const cap = totalCap(pools);
     return { offer: offerStatus({ env, now: now() }), totals: { cap, used: pools.reduce((a, p) => a + p.used, 0), ...tally(reds) }, pools, codes, channels, countries };
+  }
+
+  /** Réserves dans l'ordre de LAUNCH_POOLS, avec le plafond en vigueur, le plafond par défaut et les places restantes. */
+  async function poolsView() {
+    const order = Object.keys(LAUNCH_POOLS);
+    return (await store.listPools())
+      .map((p) => {
+        const cap = p.cap ?? null;
+        const used = p.used || 0;
+        return { pool: p.pool, cap, used, remaining: cap == null ? null : Math.max(0, cap - used), defaultCap: LAUNCH_POOLS[p.pool]?.cap ?? null, label: LAUNCH_POOLS[p.pool]?.label || p.pool };
+      })
+      .sort((a, b) => (order.indexOf(a.pool) + 1 || 99) - (order.indexOf(b.pool) + 1 || 99));
+  }
+
+  /**
+   * Décision du fondateur du 03/12/2026 (« Réglables dans l'admin ») : plafond d'une réserve, entier ≥ places déjà utilisées, ou
+   * null = sans plafond. Persisté en base (jamais réécrit au démarrage) ; chaque changement est journalisé.
+   */
+  async function adminSetPoolCap(pool, cap, { adminId = 'admin' } = {}) {
+    const id = String(pool || '');
+    if (!Object.prototype.hasOwnProperty.call(LAUNCH_POOLS, id)) {
+      throw new LaunchError('POOL_NOT_FOUND', 404, { message: 'Réserve inconnue.' });
+    }
+    if (cap !== null && !(Number.isInteger(cap) && cap >= 0 && cap <= 100000)) {
+      throw new LaunchError('INVALID_CAP', 400, { message: 'Le plafond doit être un nombre entier positif, ou « Sans plafond ».' });
+    }
+    const r = await store.setPoolCap(id, cap);
+    if (!r.ok && r.reason === 'not_found') throw new LaunchError('POOL_NOT_FOUND', 404, { message: 'Réserve inconnue.' });
+    if (!r.ok) {
+      throw new LaunchError('POOL_CAP_BELOW_USED', 409, {
+        used: r.used,
+        message: `Plafond refusé : ${r.used} place${r.used > 1 ? 's sont' : ' est'} déjà utilisée${r.used > 1 ? 's' : ''} dans cette réserve. Le plafond doit être au moins ${r.used}.`,
+      });
+    }
+    const show = (v) => (v == null ? 'sans plafond' : String(v));
+    log(`plafond ${id} : ${show(r.previous)} → ${show(cap)} par admin ${adminId}`);
+    const view = (await poolsView()).find((p) => p.pool === id);
+    return { ...view, previousCap: r.previous };
   }
 
   async function adminReferrers() {
@@ -752,7 +791,7 @@ export function createLaunchOfferService(deps) {
   return {
     isOpen, checkCode, saveCode, activate, me, myReferral, ensureReferralCode, cardSetup, cardConfirm, applySetupSession,
     grantReferralCredit, revertReferralCredit, onInvoicePaid, onRefundOrDispute, onSubscriptionDeleted, onSubscriptionUpdated,
-    onTrialWillEnd, sendReminder, sendWelcome, runJobs, adminSummary, adminReferrers, adminToReview, adminDecideCredit,
+    onTrialWillEnd, sendReminder, sendWelcome, runJobs, adminSummary, adminSetPoolCap, adminReferrers, adminToReview, adminDecideCredit,
     adminRedemptions, cancelTestRedemption, testResetEnabled,
   };
 }

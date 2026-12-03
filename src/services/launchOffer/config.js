@@ -13,9 +13,9 @@ export const LAUNCH_OFFER_END = new Date('2026-12-31T22:59:00Z');
 export const LAUNCH_METADATA_KEY = 'harx_launch_offer';
 
 /**
- * Plafonds (décisions du 01/12) : réserves de places, prises atomiquement à l'ACTIVATION. SEUL endroit où ils sont écrits : la graine
- * (store.ensureSeed) recopie `cap` en base à chaque démarrage. `cap: null` = réserve sans plafond (préparé le 03/12/2026 pour la
- * décision du fondateur en attente sur les plafonds ; AUCUNE réserve n'est à null aujourd'hui, comportement inchangé).
+ * Plafonds PAR DÉFAUT (décisions du 01/12) des réserves de places, prises atomiquement à l'ACTIVATION. Décision du fondateur du
+ * 03/12/2026 « Réglables dans l'admin » : la graine (store.ensureSeed) ne pose ces valeurs qu'à la CRÉATION d'une réserve ; ensuite
+ * le plafond vit en base et se règle par PUT /admin/pools/:pool (null = sans plafond), jamais réécrit au démarrage.
  */
 export const LAUNCH_POOLS = Object.freeze({
   fr_facebook: { cap: 25, label: 'Groupes Facebook FR', country: 'FR' },

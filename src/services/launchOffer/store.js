@@ -12,14 +12,19 @@ const oid = (id) => (mongoose.Types.ObjectId.isValid(String(id)) ? new mongoose.
 export const savedKeys = (companyId, userId) => [companyId ? String(companyId) : null, userId ? `user:${userId}` : null].filter(Boolean);
 const plain = (d) => (d && typeof d.toObject === 'function' ? d.toObject() : d);
 
-export async function createMongoStore() {
-  const M = await import('../../models/LaunchOffer.js');
+/** `models` : réservé aux tests (modèles factices au même contrat que mongoose). */
+export async function createMongoStore({ models = null } = {}) {
+  const M = models || await import('../../models/LaunchOffer.js');
   const { LaunchCode, LaunchPool, LaunchRedemption, ReferralCredit, LaunchSavedCode, LaunchNumberReserve } = M;
   const withId = (d) => (d ? { ...plain(d), id: String(d._id) } : null);
   return {
+    /**
+     * Graine au démarrage : crée seulement les réserves ABSENTES avec le plafond par défaut de LAUNCH_POOLS. Un plafond déjà en base
+     * (modifié par l'admin, décision du fondateur du 03/12/2026 « Réglables dans l'admin ») n'est jamais réécrit.
+     */
     async ensureSeed() {
       for (const [id, p] of Object.entries(LAUNCH_POOLS)) {
-        await LaunchPool.updateOne({ _id: id }, { $setOnInsert: { used: 0 }, $set: { cap: p.cap } }, { upsert: true });
+        await LaunchPool.updateOne({ _id: id }, { $setOnInsert: { used: 0, cap: p.cap } }, { upsert: true });
       }
       for (const [code, c] of Object.entries(CHANNEL_CODES)) {
         await LaunchCode.updateOne({ code }, { $setOnInsert: { code, kind: 'channel', country: c.country, channel: c.channel, pool: c.pool, used: 0, active: true } }, { upsert: true });
@@ -37,12 +42,32 @@ export async function createMongoStore() {
     releaseCodeSlot: async (code) => { await LaunchCode.updateOne({ code, used: { $gt: 0 } }, { $inc: { used: -1 } }); },
     takeCreditSlot: async (code, max) => Boolean(await LaunchCode.findOneAndUpdate({ code, creditsGranted: { $lt: max } }, { $inc: { creditsGranted: 1 } })),
     releaseCreditSlot: async (code) => { await LaunchCode.updateOne({ code, creditsGranted: { $gt: 0 } }, { $inc: { creditsGranted: -1 } }); },
-    /** Réserve sans plafond (`cap` null, préparé pour la décision en attente sur les plafonds) : place toujours prise. */
+    /**
+     * Prise d'une place au plafond COURANT (null = sans plafond). La mise à jour est conditionnée au plafond lu : si l'admin le change
+     * entre la lecture et l'écriture, la condition échoue et on relit (jamais de place prise au-delà du plafond en vigueur).
+     */
     async takePool(pool) {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const p = await LaunchPool.findById(pool).lean();
+        if (!p) return false;
+        const cap = p.cap ?? null;
+        const cond = cap == null ? { cap: null } : { cap, used: { $lt: cap } };
+        if (await LaunchPool.findOneAndUpdate({ _id: pool, ...cond }, { $inc: { used: 1 } })) return true;
+        const again = await LaunchPool.findById(pool).lean();
+        if (!again || (again.cap ?? null) === cap) return false;
+      }
+      return false;
+    },
+    /**
+     * Plafond réglé par l'admin, atomique face aux prises de place : refusé si des places déjà utilisées le dépassent.
+     * Retour : { ok: true, previous, used } ou { ok: false, reason: 'not_found' | 'below_used', used }.
+     */
+    async setPoolCap(pool, cap) {
+      const cond = cap == null ? { _id: pool } : { _id: pool, used: { $lte: cap } };
+      const before = await LaunchPool.findOneAndUpdate(cond, { $set: { cap } });
+      if (before) return { ok: true, previous: plain(before).cap ?? null, used: plain(before).used || 0 };
       const p = await LaunchPool.findById(pool).lean();
-      if (!p) return false;
-      const cond = p.cap == null ? { $or: [{ cap: null }, { cap: { $exists: false } }] } : { used: { $lt: p.cap } };
-      return Boolean(await LaunchPool.findOneAndUpdate({ _id: pool, ...cond }, { $inc: { used: 1 } }));
+      return p ? { ok: false, reason: 'below_used', used: p.used || 0 } : { ok: false, reason: 'not_found', used: 0 };
     },
     releasePool: async (pool) => { await LaunchPool.updateOne({ _id: pool, used: { $gt: 0 } }, { $inc: { used: -1 } }); },
     listPools: async () => (await LaunchPool.find({}).lean()).map((p) => ({ pool: p._id, cap: p.cap, used: p.used })),

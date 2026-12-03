@@ -39,6 +39,13 @@ export function createMemoryStore() {
     async takeCreditSlot(code, max) { await tick(); const c = codes.get(code); if (!c || (c.creditsGranted || 0) >= max) return false; c.creditsGranted = (c.creditsGranted || 0) + 1; return true; },
     async releaseCreditSlot(code) { const c = codes.get(code); if (c && c.creditsGranted > 0) c.creditsGranted -= 1; },
     async takePool(pool) { await tick(); const p = pools.get(pool); if (!p || (p.cap != null && p.used >= p.cap)) return false; p.used += 1; return true; },
+    async setPoolCap(pool, cap) {
+      await tick();
+      const p = pools.get(pool);
+      if (!p) return { ok: false, reason: 'not_found', used: 0 };
+      if (cap != null && p.used > cap) return { ok: false, reason: 'below_used', used: p.used };
+      const previous = p.cap ?? null; p.cap = cap; return { ok: true, previous, used: p.used };
+    },
     async releasePool(pool) { const p = pools.get(pool); if (p && p.used > 0) p.used -= 1; },
     async listPools() { return [...pools.values()].map(copy); },
     async insertRedemption(doc) {
