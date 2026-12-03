@@ -629,3 +629,122 @@ test('service : code enregistré par utilisateur (sans société) utilisé par a
   assert.equal(await store.getSavedCode('c1', 'u1'), null);
   await expectCode(svc.saveCode({ companyId: null, userId: 'u1', code: 'NOMADZZZ' }), 'LAUNCH_CODE_UNKNOWN', 404);
 });
+
+// ---- Recette : annuler un mois offert de test (LAUNCH_OFFER_TEST_RESET=1, jamais avec une clé Stripe live) ------------------------
+const ENV_RESET = { ...ENV_ON, LAUNCH_OFFER_TEST_RESET: '1', STRIPE_SECRET_KEY: 'sk_test_x' };
+function withRetrieve(stripe) {
+  stripe.subscriptions.retrieve = async (id) => ({ id, status: stripe.calls.canceled.includes(id) ? 'canceled' : 'trialing', livemode: false });
+  return stripe;
+}
+async function resetRoutes(t, env) {
+  const router = createLaunchOfferRoutes({
+    service: t.svc,
+    env,
+    auth: (_req, _res, next) => next(),
+    isAdmin: (req) => (req.headers.authorization === 'Bearer admin' ? 'admin-1' : null),
+  });
+  return serve(router);
+}
+const asAdmin = { headers: { authorization: 'Bearer admin' } };
+
+test('annulation de test : 404 sans LAUNCH_OFFER_TEST_RESET=1 (liste et annulation), même pour un admin', async () => {
+  const t = setup(); await t.ready; withRetrieve(t.stripe);
+  const out = await t.svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
+  assert.equal(out.activated, true);
+  const id = [...t.store.redemptions.keys()][0];
+  const { base, close } = await resetRoutes(t, ENV_ON);
+  try {
+    assert.equal((await fetch(`${base}/admin/redemptions`, asAdmin)).status, 404);
+    assert.equal((await fetch(`${base}/admin/redemptions/${id}/cancel-test`, { method: 'POST', ...asAdmin })).status, 404);
+    assert.equal(t.store.redemptions.size, 1, 'rien supprimé');
+  } finally { await close(); }
+  await expectCode(t.svc.cancelTestRedemption(id, { adminId: 'a' }), 'NOT_FOUND', 404);
+});
+
+test('annulation de test : refusée sans jeton admin (401)', async () => {
+  const t = setup({ env: ENV_RESET }); await t.ready; withRetrieve(t.stripe);
+  await t.svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
+  const id = [...t.store.redemptions.keys()][0];
+  const { base, close } = await resetRoutes(t, ENV_RESET);
+  try {
+    assert.equal((await fetch(`${base}/admin/redemptions`)).status, 401);
+    assert.equal((await fetch(`${base}/admin/redemptions/${id}/cancel-test`, { method: 'POST', headers: { authorization: 'Bearer user' } })).status, 401);
+    assert.equal(t.store.redemptions.size, 1);
+    assert.equal(t.stripe.calls.canceled.length, 0);
+  } finally { await close(); }
+});
+
+test('annulation de test : liste, suppression effective (place, réserve, abonnement Stripe) puis nouvelle activation pour la même identité', async () => {
+  const t = setup({ env: ENV_RESET, identities: { c1: 'doc:same', c2: 'doc:same' } }); await t.ready; withRetrieve(t.stripe);
+  await t.svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
+  const id = [...t.store.redemptions.keys()][0];
+  assert.equal(t.store.pools.get('fr_facebook').used, 1);
+  await t.store.addReserve({ phoneNumber: FR(1).phoneNumber, until: new Date(T0 + 30 * DAY), identityKey: 'doc:same', companyId: 'c1' });
+  // Même personne vérifiée, autre société : refusée tant que la redemption existe.
+  await expectCode(t.svc.activate({ req: {}, access: access(2), body: { code: 'NOMADFB', chosenNumber: FR(2) } }), 'LAUNCH_CODE_ALREADY_USED', 409);
+
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...a) => { logs.push(a.join(' ')); };
+  const { base, close } = await resetRoutes(t, ENV_RESET);
+  try {
+    const list = await (await fetch(`${base}/admin/redemptions`, asAdmin)).json();
+    assert.equal(list.redemptions.length, 1);
+    assert.equal(list.redemptions[0].id, id);
+    assert.equal(list.redemptions[0].code, 'NOMADFB');
+    assert.equal(list.redemptions[0].companyId, 'c1');
+    assert.equal(list.redemptions[0].status, 'trialing');
+    assert.ok(list.redemptions[0].activatedAt);
+    const res = await fetch(`${base}/admin/redemptions/${id}/cancel-test`, { method: 'POST', ...asAdmin });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.cancelled, true);
+    assert.equal(body.subscriptionCanceled, true);
+    assert.equal(body.reservesRemoved, 1);
+    assert.equal((await fetch(`${base}/admin/redemptions/${id}/cancel-test`, { method: 'POST', ...asAdmin })).status, 404, 'déjà supprimée');
+  } finally { console.log = origLog; await close(); }
+  assert.ok(logs.some((l) => l.includes(`[mois-offert] annulation de test : redemption ${id} par admin admin-1`)), 'appel journalisé');
+  assert.equal(t.store.redemptions.size, 0);
+  assert.equal(t.store.pools.get('fr_facebook').used, 0, 'place rendue');
+  assert.equal(t.store.reserves.size, 0, 'réserve du numéro retirée');
+  assert.deepEqual(t.stripe.calls.canceled, ['sub_1'], 'abonnement Stripe d\'essai arrêté');
+  // Nouvelle activation possible pour la même identité (même société, puis le numéro n'est plus en réserve).
+  const again = await t.svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
+  assert.equal(again.activated, true);
+  assert.equal(t.store.pools.get('fr_facebook').used, 1);
+});
+
+test('annulation de test : code parrain -> place du code rendue ; abonnement déjà arrêté -> pas de second arrêt', async () => {
+  const t = setup({ env: ENV_RESET, referrers: { c9: { status: 'active', customerId: 'cus_c9', priceId: 'p', currency: 'eur' } } }); await t.ready; withRetrieve(t.stripe);
+  const ref = await t.svc.ensureReferralCode({ companyId: 'c9', userId: 'u9', firstName: 'Sara' });
+  await t.svc.activate({ req: {}, access: access(1), body: { code: ref.code, chosenNumber: FR(1) } });
+  assert.equal(t.store.codes.get(ref.code).used, 1);
+  const id = [...t.store.redemptions.keys()][0];
+  t.stripe.calls.canceled.push('sub_1');
+  const out = await t.svc.cancelTestRedemption(id, { adminId: 'a' });
+  assert.equal(out.subscriptionCanceled, false);
+  assert.equal(t.store.codes.get(ref.code).used, 0);
+  assert.equal(t.store.pools.get('fr_referral').used, 0);
+});
+
+test('annulation de test : refusée avec une clé Stripe live (sk_live), rien supprimé', async () => {
+  const live = { ...ENV_RESET, STRIPE_SECRET_KEY: 'sk_live_x' };
+  const t = setup({ env: live }); await t.ready; withRetrieve(t.stripe);
+  await t.svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
+  const id = [...t.store.redemptions.keys()][0];
+  const { base, close } = await resetRoutes(t, live);
+  try {
+    const res = await fetch(`${base}/admin/redemptions/${id}/cancel-test`, { method: 'POST', ...asAdmin });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).code, 'LAUNCH_TEST_RESET_LIVE_REFUSED');
+  } finally { await close(); }
+  assert.equal(t.store.redemptions.size, 1);
+  assert.equal(t.stripe.calls.canceled.length, 0);
+  assert.equal(t.store.pools.get('fr_facebook').used, 1);
+  // Abonnement Stripe en mode live même avec une clé test : refusé aussi.
+  const t2 = setup({ env: ENV_RESET }); await t2.ready;
+  t2.stripe.subscriptions.retrieve = async (sid) => ({ id: sid, status: 'trialing', livemode: true });
+  await t2.svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
+  await expectCode(t2.svc.cancelTestRedemption([...t2.store.redemptions.keys()][0]), 'LAUNCH_TEST_RESET_LIVE_REFUSED', 403);
+  assert.equal(t2.store.redemptions.size, 1);
+});

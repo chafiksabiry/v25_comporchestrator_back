@@ -747,6 +747,9 @@ async function handleSubscriptionDeleted(subscription) {
   await onStripeSubscriptionEnded({ ...subscription, status: 'canceled' });
 }
 
+/** Annulation d'un mois offert de test (recette) : même mise à jour locale que le webhook customer.subscription.deleted. */
+export const handleStripeSubscriptionDeleted = (subscription) => handleSubscriptionDeleted(subscription);
+
 async function handleProductUpdated(product) {
   // Sync real Stripe Catalog fields (name, description, marketing_features, metadata limits).
   const prices = await stripeService.getPublicPlans();

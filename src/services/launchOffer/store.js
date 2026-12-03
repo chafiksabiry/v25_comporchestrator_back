@@ -69,6 +69,8 @@ export async function createMongoStore() {
       return r.modifiedCount > 0;
     },
     listCredits: async (filter = {}) => (await ReferralCredit.find(filter).sort({ createdAt: 1 }).lean()).map(withId),
+    /** Recette (annulation de test) uniquement. */
+    deleteCredit: async (id) => { await ReferralCredit.deleteOne({ _id: oid(id) }); },
     /** Code de la société, sinon celui que l'utilisateur a saisi à l'inscription avant que sa société existe (`user:<id>`). */
     async getSavedCode(companyId, userId = null) {
       for (const id of savedKeys(companyId, userId)) {
@@ -93,6 +95,14 @@ export async function createMongoStore() {
       );
     },
     findReserve: async (phoneNumber) => LaunchNumberReserve.findOne({ phoneNumber }).lean(),
+    /** Recette (annulation de test) : réserve du numéro du mois offert, et celles posées pour cette société et cette personne. */
+    async removeReserves({ phoneNumber, companyId, identityKey }) {
+      const or = [];
+      if (phoneNumber) or.push({ phoneNumber });
+      if (companyId && identityKey) or.push({ companyId: String(companyId), identityKeys: identityKey });
+      if (!or.length) return 0;
+      return (await LaunchNumberReserve.deleteMany({ $or: or })).deletedCount || 0;
+    },
     async reservedAmong(numbers, now) {
       if (!numbers?.length) return new Set();
       const rows = await LaunchNumberReserve.find({ phoneNumber: { $in: numbers }, until: { $gt: new Date(now) } }).select('phoneNumber').lean();

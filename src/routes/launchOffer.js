@@ -6,7 +6,9 @@
  *    après la saisie du code) ; le code est alors gardé pour cet utilisateur et retrouvé par /me et /activate dès qu'il est
  *    titulaire de sa société. Un membre ou un agent reste refusé (403) ;
  *  - admin HARX (JWT `typeUser === 'admin'`, comme /admin/identity) : GET /admin/summary, /admin/referrers, /admin/to-review,
- *    POST /admin/credits/:id/decision.
+ *    POST /admin/credits/:id/decision ;
+ *  - recette seulement (LAUNCH_OFFER_TEST_RESET=1, sinon 404 pour tous) : GET /admin/redemptions, POST /admin/redemptions/:id/cancel-test
+ *    (annuler un mois offert de test ; refusé avec une clé Stripe live).
  * Aucune route de paiement : checkout/init et son refus de tout `promotionCode` ne changent pas.
  */
 import express from 'express';
@@ -20,7 +22,7 @@ import { CHECK_RATE, errorBody, offerStatus } from '../services/launchOffer/conf
 import { LaunchError, PassThrough } from '../services/launchOffer/service.js';
 import { stripeLocaleFromRequest } from '../services/stripeLocale.js';
 
-export function createLaunchOfferRoutes({ service, limiter = createRateLimiter(CHECK_RATE), auth = authenticate, isAdmin = adminFromToken, accessOf = callerAccess } = {}) {
+export function createLaunchOfferRoutes({ service, limiter = createRateLimiter(CHECK_RATE), auth = authenticate, isAdmin = adminFromToken, accessOf = callerAccess, env = process.env } = {}) {
   const router = express.Router();
   const svc = async () => (typeof service === 'function' ? service() : service);
 
@@ -109,6 +111,17 @@ export function createLaunchOfferRoutes({ service, limiter = createRateLimiter(C
   });
   router.post('/admin/credits/:id/decision', admin, async (req, res) => {
     try { return res.json(await (await svc()).adminDecideCredit(req.params.id, String(req.body?.decision || ''))); } catch (e) { return send(res, e); }
+  });
+
+  // Recette seulement : sans LAUNCH_OFFER_TEST_RESET=1, ces routes n'existent pas (404, avant même la garde admin).
+  const testReset = (_req, res, next) => (String(env.LAUNCH_OFFER_TEST_RESET ?? '') === '1' ? next() : res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' }));
+  router.get('/admin/redemptions', testReset, admin, async (_req, res) => {
+    try { return res.json(await (await svc()).adminRedemptions()); } catch (e) { return send(res, e); }
+  });
+  router.post('/admin/redemptions/:id/cancel-test', testReset, admin, async (req, res) => {
+    const adminId = String(isAdmin(req) === true ? 'admin' : isAdmin(req));
+    console.log(`[mois-offert] annulation de test : redemption ${req.params.id} par admin ${adminId}`);
+    try { return res.json(await (await svc()).cancelTestRedemption(req.params.id, { adminId })); } catch (e) { return send(res, e); }
   });
 
   return router;
