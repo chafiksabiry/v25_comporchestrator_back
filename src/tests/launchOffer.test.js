@@ -66,7 +66,8 @@ function fakeStripe() {
   return st;
 }
 
-function setup({ env = ENV_ON, now = T0, identities = {}, unpaid = new Set(), referrers = {}, gates = {} } = {}) {
+const ALL_NOMAD = ['FR', 'US', 'GB', 'CA'];
+function setup({ env = ENV_ON, now = T0, identities = {}, unpaid = new Set(), referrers = {}, gates = {}, verified = {}, extra = {} } = {}) {
   const store = createMemoryStore();
   const stripe = fakeStripe();
   const clock = { now };
@@ -78,6 +79,8 @@ function setup({ env = ENV_ON, now = T0, identities = {}, unpaid = new Set(), re
     paymentGate: async () => gates.payment || { ok: true },
     normalizeChosen: (c) => (c?.phoneNumber ? { phoneNumber: c.phoneNumber, country: cfg.normCountry(c.country) } : null),
     identityOf: async (companyId) => ({ key: identities[companyId] || `doc:${companyId}` }),
+    // Pays vérifiés (résidence / nationalité) : les 4 pays NOMAD par défaut, sauf indication du test.
+    verifiedCountries: async (companyId) => (verified[companyId] === null ? { verified: false, countries: [] } : { verified: true, countries: verified[companyId] || ALL_NOMAD }),
     hasUnpaidNomad: async ({ companyId, identityKey }) => unpaid.has(companyId) || unpaid.has(identityKey),
     resolvePlan: async () => ({ priceId: 'price_nomad', amounts: { eur: 1999, usd: 1999, gbp: 1999, cad: 2999 }, baseCurrency: 'eur' }),
     currencyFor: (country) => ({ US: 'usd', GB: 'gbp', CA: 'cad' }[country] || 'eur'),
@@ -92,6 +95,7 @@ function setup({ env = ENV_ON, now = T0, identities = {}, unpaid = new Set(), re
     hasCard: async () => false,
     activeNomadOwners: async () => [],
     sendEmail: async (kind, r) => { emails.push({ kind, r }); return true; },
+    ...extra,
   });
   return { store, stripe, clock, emails, svc, ready: store.ensureSeed() };
 }
@@ -261,7 +265,7 @@ async function referrer(t, companyIdx = 100) {
   return ref.code;
 }
 
-test('code parrain : 5 filleuls max, réserve FR 35 commune, filleuls US dans la réserve US (avec NOMADUS)', async () => {
+test('code parrain : plus de limite de filleuls (6e accepté), réserve FR 35 commune, filleuls US dans la réserve US (avec NOMADUS)', async () => {
   const t = setup({ referrers: { c100: { status: 'active', customerId: 'cus_ref', currency: 'eur', priceId: 'p' } } });
   await t.ready;
   const code = await referrer(t);
@@ -270,12 +274,12 @@ test('code parrain : 5 filleuls max, réserve FR 35 commune, filleuls US dans la
   assert.equal(second.code, 'NOMADSARA2');
   const check = await t.svc.checkCode('nomadsara');
   assert.equal(check.valid, true); assert.equal(check.referrerFirstName, 'Sara'); assert.equal(check.country, null);
-  // 1 filleul US + 4 FR = 5 ; le 6e est refusé.
+  // 1 filleul US + 5 FR = 6 : le 6e est accepté (décision du 03/12/2026, plus de limite par code).
   await t.svc.activate({ req: {}, access: access(1), body: { code, chosenNumber: US(1) } });
-  for (let i = 2; i <= 5; i += 1) await t.svc.activate({ req: {}, access: access(i), body: { code, chosenNumber: FR(i) } });
-  await expectCode(t.svc.activate({ req: {}, access: access(6), body: { code, chosenNumber: FR(6) } }), 'LAUNCH_CODE_FULL', 409);
+  for (let i = 2; i <= 6; i += 1) await t.svc.activate({ req: {}, access: access(i), body: { code, chosenNumber: FR(i) } });
   assert.equal(t.store.pools.get('US').used, 1);
-  assert.equal(t.store.pools.get('fr_referral').used, 4);
+  assert.equal(t.store.pools.get('fr_referral').used, 5);
+  assert.equal(t.store.codes.get(code).used, 6, 'compteur de suivi tenu, sans plafond');
   const us = [...t.store.redemptions.values()].find((r) => r.country === 'US');
   assert.equal(us.channel, 'us_referral');
   // Réserve US commune avec NOMADUS : 19 places restantes.
@@ -445,14 +449,115 @@ test('rappel J-3 (comptes sans carte) une seule fois ; e-mail 1 à l\'activation
   assert.equal(t.emails.filter((e) => e.kind === 'reminder').length, 1);
 });
 
-test('premier vrai paiement : statut payant, code fermé après 5 filleuls (T14)', async () => {
+test('T14 : code parrain toujours ouvert après 5 filleuls ; fermé seulement à la fin de l’opération', async () => {
   const t = setup({ referrers: { c100: { status: 'active', customerId: 'cus_ref', currency: 'eur', priceId: 'p' } } });
   await t.ready;
   const code = await referrer(t);
   await referees(t, code, 5);
   const v = await t.svc.myReferral({ companyId: 'c100', userId: 'u100' });
-  assert.equal(v.closed, true); assert.equal(v.closedReason, 'max_referrals');
+  assert.equal(v.closed, false); assert.equal(v.closedReason, null);
+  assert.equal(v.count, 5); assert.equal(v.maxReferrals, null);
   assert.equal(v.shareUrl, `/nomad/inscription?code=${code}`);
+  t.clock.now = Date.parse('2027-01-01T00:00:00Z');
+  const after = await t.svc.myReferral({ companyId: 'c100', userId: 'u100' });
+  assert.equal(after.closed, true); assert.equal(after.closedReason, 'offer_ended');
+});
+
+test('03/12 : 10 filleuls sur un même code tous acceptés (6e et 10e compris) ; crédit du parrain toujours ≤ 3 mois', async () => {
+  const t = setup({ referrers: { c100: { status: 'active', customerId: 'cus_ref', currency: 'eur', priceId: 'p' } } });
+  await t.ready;
+  const code = await referrer(t);
+  const subs = [];
+  for (let i = 1; i <= 10; i += 1) {
+    const res = await t.svc.activate({ req: {}, access: access(i), body: { code, chosenNumber: FR(i) } });
+    assert.equal(res.activated, true, `filleul ${i} accepté`);
+    subs.push([...t.store.redemptions.values()].find((r) => r.companyId === `c${i}`).subscriptionId);
+  }
+  assert.equal((await t.svc.checkCode(code)).valid, true, 'le code reste valable après 10 filleuls');
+  assert.equal(t.store.pools.get('fr_referral').used, 10);
+  await Promise.all(subs.map((sub, i) => t.svc.onInvoicePaid({ id: `in_${i}`, amount_paid: 1999, subscription: sub })));
+  assert.equal(t.stripe.calls.balance.length, 3, 'jamais plus de 3 mois crédités');
+  assert.equal(t.store.codes.get(code).creditsGranted, 3);
+  const v = await t.svc.myReferral({ companyId: 'c100', userId: 'u100' });
+  assert.equal(v.count, 10); assert.equal(v.monthsEarned, 3); assert.equal(v.maxMonths, 3); assert.equal(v.closed, false);
+  const admin = (await t.svc.adminReferrers()).referrers.find((r) => r.code === code);
+  assert.equal(admin.referrals, 10); assert.equal(admin.maxReferrals, null); assert.equal(admin.monthsEarned, 3);
+  const row = (await t.svc.adminSummary()).codes.find((c) => c.code === code);
+  assert.equal(row.cap, null); assert.equal(row.open, true);
+});
+
+test('03/12 : code parrain créé dès l’activation (prénom du compte, identité, empreinte IP) et renvoyé', async () => {
+  const t = setup({ extra: { ipOf: (req) => req?.ip || '' } });
+  await t.ready;
+  const res = await t.svc.activate({ req: { ip: '203.0.113.7', headers: {} }, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
+  assert.equal(res.referralCode, 'NOMADPRENOMU1');
+  const doc = t.store.codes.get('NOMADPRENOMU1');
+  assert.ok(doc, 'code créé avant la réponse');
+  assert.equal(doc.kind, 'referral'); assert.equal(doc.referrerCompanyId, 'c1'); assert.equal(doc.referrerUserId, 'u1');
+  assert.equal(doc.referrerFirstName, 'Prenomu1');
+  assert.equal(doc.referrerIdentityKey, 'doc:c1');
+  assert.match(String(doc.referrerIpHash), /^[0-9a-f]{32}$/);
+  // Le code est valable tout de suite pour un filleul, et l'e-mail 1 (T15) reprend le même code.
+  assert.equal((await t.svc.checkCode('nomadprenomu1')).valid, true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(t.emails.find((e) => e.kind === 'welcome')?.r.referralCode, 'NOMADPRENOMU1');
+});
+
+test('03/12 : échec de création du code parrain → activation quand même réussie (rattrapée plus tard)', async () => {
+  const t = setup();
+  await t.ready;
+  const insert = t.store.insertCode;
+  t.store.insertCode = async () => { throw new Error('base indisponible'); };
+  const res = await t.svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } });
+  assert.equal(res.activated, true); assert.equal(res.referralCode, null);
+  t.store.insertCode = insert;
+});
+
+test('03/12 : abonné payant sans mois offert → code parrain toujours créé par les voies existantes (carte, tâche horaire)', async () => {
+  const t = setup({ referrers: { c300: { status: 'active' } }, extra: { activeNomadOwners: async () => [{ companyId: 'c301', userId: 'u301', fullName: 'Lina Doe' }] } });
+  await t.ready;
+  const view = await t.svc.myReferral({ companyId: 'c300', userId: 'u300', req: {} });
+  assert.equal(view.code, 'NOMADPRENOMU300');
+  assert.equal((await t.svc.runJobs()).referralCodes, 1);
+  assert.ok(t.store.codes.get('NOMADLINA'));
+});
+
+test('point 4 (03/12) : numéro seulement dans un pays de résidence ou de nationalité vérifié, même règle FR, US, GB, CA', async () => {
+  const GB = (i) => ({ phoneNumber: `+44207${String(i).padStart(7, '0')}`, country: 'GB' });
+  const CA = (i) => ({ phoneNumber: `+1416555${String(i).padStart(4, '0')}`, country: 'CA' });
+  const t = setup({ verified: { c1: ['FR'], c2: ['US'], c3: ['GB'], c4: ['CA'], c5: ['DE'], c6: ['GB'], c7: ['FR'], c8: ['DE', 'MA'], c9: null } });
+  await t.ready;
+  // Pays vérifié = pays du numéro : accepté dans les 4 pays.
+  assert.equal((await t.svc.activate({ req: {}, access: access(1), body: { code: 'NOMADFB', chosenNumber: FR(1) } })).activated, true);
+  assert.equal((await t.svc.activate({ req: {}, access: access(2), body: { code: 'NOMADUS', chosenNumber: US(2) } })).activated, true);
+  assert.equal((await t.svc.activate({ req: {}, access: access(3), body: { code: 'NOMADUK', chosenNumber: GB(3) } })).activated, true);
+  assert.equal((await t.svc.activate({ req: {}, access: access(4), body: { code: 'NOMADCA', chosenNumber: CA(4) } })).activated, true);
+  // Zone Europe NON appliquée : résident allemand -> FR refusé ; résident britannique -> FR refusé ; résident français -> GB refusé.
+  const ref = (await t.svc.ensureReferralCode({ companyId: 'c100', userId: 'u100', firstName: 'Sara' })).code;
+  await expectCode(t.svc.activate({ req: {}, access: access(5), body: { code: 'NOMADFB', chosenNumber: FR(5) } }), 'COUNTRY_NOT_ALLOWED', 403);
+  await expectCode(t.svc.activate({ req: {}, access: access(6), body: { code: ref, chosenNumber: FR(6) } }), 'COUNTRY_NOT_ALLOWED', 403);
+  await expectCode(t.svc.activate({ req: {}, access: access(7), body: { code: ref, chosenNumber: GB(7) } }), 'COUNTRY_NOT_ALLOWED', 403);
+  await expectCode(t.svc.activate({ req: {}, access: access(8), body: { code: 'NOMADUS', chosenNumber: US(8) } }), 'COUNTRY_NOT_ALLOWED', 403);
+  await expectCode(t.svc.activate({ req: {}, access: access(9), body: { code: 'NOMADFB', chosenNumber: FR(9) } }), 'IDENTITY_NOT_VERIFIED', 409);
+  // Aucun refus ne prend de place ni ne crée d'abonnement.
+  assert.equal(t.store.pools.get('fr_facebook').used, 1); assert.equal(t.store.pools.get('fr_referral').used, 0);
+  assert.equal(t.store.pools.get('GB').used, 1); assert.equal(t.store.pools.get('US').used, 1); assert.equal(t.store.pools.get('CA').used, 1);
+  assert.equal(t.stripe.calls.subs.length, 4);
+});
+
+test('point 3 (préparé, inchangé) : plafonds actuels 60 FR (35 + 25), 20 US, 15 UK, 5 CA ; réserve à null = sans plafond', async () => {
+  assert.deepEqual(Object.fromEntries(Object.entries(cfg.LAUNCH_POOLS).map(([k, p]) => [k, p.cap])), { fr_facebook: 25, fr_referral: 35, US: 20, GB: 15, CA: 5 });
+  assert.equal(cfg.totalCap(Object.values(cfg.LAUNCH_POOLS)), 100);
+  assert.equal(cfg.poolHasRoom({ cap: 5, used: 5 }), false);
+  assert.equal(cfg.poolHasRoom({ cap: null, used: 999 }), true);
+  assert.equal(cfg.totalCap([{ cap: 5 }, { cap: null }]), null);
+  const t = setup();
+  await t.ready;
+  t.store.pools.get('CA').cap = null;
+  const CA = (i) => ({ phoneNumber: `+1416555${String(i).padStart(4, '0')}`, country: 'CA' });
+  for (let i = 1; i <= 7; i += 1) assert.equal((await t.svc.activate({ req: {}, access: access(i), body: { code: 'NOMADCA', chosenNumber: CA(i) } })).activated, true);
+  assert.equal(t.store.pools.get('CA').used, 7);
+  assert.equal((await t.svc.checkCode('NOMADCA')).valid, true);
 });
 
 test('webhook : handleLaunchOfferEvent route les événements et ne lève jamais', async () => {

@@ -6,7 +6,7 @@
  *    après la saisie du code) ; le code est alors gardé pour cet utilisateur et retrouvé par /me et /activate dès qu'il est
  *    titulaire de sa société. Un membre ou un agent reste refusé (403) ;
  *  - admin HARX (JWT `typeUser === 'admin'`, comme /admin/identity) : GET /admin/summary, /admin/referrers, /admin/to-review,
- *    POST /admin/credits/:id/decision ;
+ *    POST /admin/credits/:id/decision, PUT /admin/pools/:pool (plafond d'une réserve, 03/12/2026) ;
  *  - recette seulement (LAUNCH_OFFER_TEST_RESET=1, sinon 404 pour tous) : GET /admin/redemptions, POST /admin/redemptions/:id/cancel-test
  *    (annuler un mois offert de test ; refusé avec une clé Stripe live).
  * Aucune route de paiement : checkout/init et son refus de tout `promotionCode` ne changent pas.
@@ -102,6 +102,16 @@ export function createLaunchOfferRoutes({ service, limiter = createRateLimiter(C
 
   router.get('/admin/summary', admin, async (req, res) => {
     try { return res.json(await (await svc()).adminSummary({ filter: String(req.query.filter || 'all') })); } catch (e) { return send(res, e); }
+  });
+  // Plafond d'une réserve (décision du fondateur du 03/12/2026 : « Réglables dans l'admin »). Corps { cap: entier ≥ utilisées | null }.
+  router.put('/admin/pools/:pool', admin, async (req, res) => {
+    const body = req.body || {};
+    if (!Object.prototype.hasOwnProperty.call(body, 'cap')) {
+      return res.status(400).json({ error: 'INVALID_CAP', code: 'INVALID_CAP', message: 'Le plafond doit être un nombre entier positif, ou « Sans plafond ».' });
+    }
+    const id = isAdmin(req);
+    const adminId = String(id === true ? 'admin' : id);
+    try { return res.json(await (await svc()).adminSetPoolCap(req.params.pool, body.cap, { adminId })); } catch (e) { return send(res, e); }
   });
   router.get('/admin/referrers', admin, async (_req, res) => {
     try { return res.json(await (await svc()).adminReferrers()); } catch (e) { return send(res, e); }

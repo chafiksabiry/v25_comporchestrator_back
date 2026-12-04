@@ -32,7 +32,9 @@ codeSchema.index({ referrerCompanyId: 1 }, { unique: true, partialFilterExpressi
 
 const poolSchema = new mongoose.Schema({
   _id: { type: String },
-  cap: { type: Number, required: true },
+  // Valeur par défaut de LAUNCH_POOLS (config.js) posée à la création seulement ; réglable ensuite dans l'admin (03/12/2026),
+  // jamais réécrite au démarrage. null = réserve sans plafond.
+  cap: { type: Number, default: null },
   used: { type: Number, default: 0 },
 }, { ...opts, collection: 'launch_pools' });
 

@@ -49,6 +49,8 @@ export async function defaultLaunchDeps() {
     stripe: new Proxy({}, { get: (_t, k) => stripeClient()[k] }),
     existingGate: (companyId) => existingNomadSubscriptionGate(companyId),
     eligibility: (req, companyId) => soloCheckoutEligibility(req, companyId),
+    /** Pays de résidence / nationalité VÉRIFIÉS (collection serveur), comme à l'achat du numéro : même règle pour les 4 pays. */
+    verifiedCountries: async (companyId) => (await (await import('../identity/service.js')).identityService()).verifiedCountriesFor(companyId),
     paymentGate: (req, args) => nomadSoloPaymentGate(req, args),
     normalizeChosen: normalizeChosenNumber,
     /** Clé de la personne vérifiée : empreinte HMAC du document (jamais le numéro en clair), sinon le dossier validé. */

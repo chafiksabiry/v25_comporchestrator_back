@@ -12,7 +12,11 @@ export const LAUNCH_OFFER_ID = '2026-12';
 export const LAUNCH_OFFER_END = new Date('2026-12-31T22:59:00Z');
 export const LAUNCH_METADATA_KEY = 'harx_launch_offer';
 
-/** Plafonds (décisions du 01/12) : réserves de places, prises atomiquement à l'ACTIVATION. */
+/**
+ * Plafonds PAR DÉFAUT (décisions du 01/12) des réserves de places, prises atomiquement à l'ACTIVATION. Décision du fondateur du
+ * 03/12/2026 « Réglables dans l'admin » : la graine (store.ensureSeed) ne pose ces valeurs qu'à la CRÉATION d'une réserve ; ensuite
+ * le plafond vit en base et se règle par PUT /admin/pools/:pool (null = sans plafond), jamais réécrit au démarrage.
+ */
 export const LAUNCH_POOLS = Object.freeze({
   fr_facebook: { cap: 25, label: 'Groupes Facebook FR', country: 'FR' },
   fr_referral: { cap: 35, label: 'Parrainage FR', country: 'FR' },
@@ -38,7 +42,15 @@ export const CHANNEL_LABELS = Object.freeze({
   us_referral: 'Parrainage US', uk_referral: 'Parrainage UK', ca_referral: 'Parrainage CA',
 });
 
-export const MAX_REFERRALS_PER_CODE = 5;
+/** Place libre dans une réserve `{cap, used}` : toujours vrai sans plafond (`cap` null). */
+export const poolHasRoom = (p) => Boolean(p) && (p.cap == null || (p.used || 0) < p.cap);
+/** Somme des plafonds, ou null si une réserve est sans plafond. */
+export const totalCap = (pools) => (pools.some((p) => p.cap == null) ? null : pools.reduce((a, p) => a + p.cap, 0));
+
+/**
+ * Décision du fondateur du 03/12/2026 : plus de limite de filleuls par code parrain (l'ancien plafond de 5 est supprimé, le code ne
+ * se « remplit » plus ; il ne ferme qu'à la fin de l'opération). La récompense du parrain reste plafonnée à 3 mois.
+ */
 export const MAX_REFERRAL_MONTHS = 3;
 /** Remboursement ou contestation du premier paiement du filleul dans ce délai : le mois du parrain est annulé. */
 export const REFERRAL_CLAWBACK_MS = 30 * 24 * 60 * 60 * 1000;

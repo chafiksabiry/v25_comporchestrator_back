@@ -358,7 +358,7 @@ test('recharges en dollars canadiens : 30 min = 8 $ CA (60 / 16, 150 / 40, 300 /
   for (const c of ['EUR', 'USD', 'GBP']) assert.deepEqual(O.minutePacksFor(c).map((p) => p.priceCents), [1000, 2500, 5000], c);
   const req = { headers: { authorization: `Bearer ${jwt.sign({ userId: 'u1' }, process.env.JWT_SECRET)}` } };
   assert.equal(await offerPurchaseCurrency(req, 'c1', { lookup: async () => 'CA', customerCurrency: async () => 'cad', travelerCurrency: async () => null, dbReady: () => true }), 'CAD');
-  assert.equal(T.travelerCurrency('CAD', 'CAD'), 'USD', 'Traveler : aucun montant CAD décidé, dollar américain');
+  assert.equal(T.travelerCurrency('CAD', 'CAD'), 'CAD', 'Traveler Canada : dollars canadiens (décision du 04/12/2026)');
 });
 
 test('PayPal retiré par configuration (PAYPAL_CHECKOUT_DISABLED=true, posé en recette) : jamais proposé ni utilisable', async () => {
@@ -407,9 +407,9 @@ test('Traveler, garde du paiement : ressortissant exempté, passeport seul (aucu
   assert.equal(ma.ok, false); assert.equal(ma.body.code, 'TRIP_DATES_REQUIRED');
 });
 
-test('Traveler, prix par pays du numéro (27/11/2026) : Canada 14,99 $ US ; US 9,99 $ ; UK 9,99 £ ; FR 9,99 € ; autre montant refusé', async () => {
+test('Traveler, prix par pays du numéro (27/11/2026, Canada en $ CA le 04/12/2026) : Canada 14,99 $ CA ; US 9,99 $ ; UK 9,99 £ ; FR 9,99 € ; autre montant refusé', async () => {
   const O = await import('../services/nomadOffers.js');
-  assert.deepEqual(O.travelerPriceFor('CA'), { cents: 1499, currency: 'USD' });
+  assert.deepEqual(O.travelerPriceFor('CA'), { cents: 1499, currency: 'CAD' });
   assert.deepEqual(O.travelerPriceFor('US'), { cents: 999, currency: 'USD' });
   assert.deepEqual(O.travelerPriceFor('UK'), { cents: 999, currency: 'GBP' });
   assert.deepEqual(O.travelerPriceFor('FR'), { cents: 999, currency: 'EUR' });
@@ -417,6 +417,7 @@ test('Traveler, prix par pays du numéro (27/11/2026) : Canada 14,99 $ US ; US 9
   const pay = (amount, currency, phoneNumber) => ({ _id: 'p1', companyId: 'c1', amount, currency, meta: { userId: 'u1', chosenNumber: { phoneNumber } } });
   await assert.rejects(T.fulfillTravelerPurchase(pay(999, 'USD', '+14314507791'), { ensurePlan: async () => ({ _id: 'x' }) }), /TRAVELER_AMOUNT_MISMATCH/, 'Canada payé 9,99');
   await assert.rejects(T.fulfillTravelerPurchase(pay(1499, 'EUR', '+14314507791'), { ensurePlan: async () => ({ _id: 'x' }) }), /TRAVELER_AMOUNT_MISMATCH/, 'mauvaise devise');
+  await assert.rejects(T.fulfillTravelerPurchase(pay(1499, 'USD', '+14314507791'), { ensurePlan: async () => ({ _id: 'x' }) }), /TRAVELER_AMOUNT_MISMATCH/, 'Canada payé 14,99 $ US (ancienne règle)');
 });
 
 // --- NOMAD Traveler : 20 000 jetons IA inclus (décision du 27/11/2026) ------------------------------------------------------------
