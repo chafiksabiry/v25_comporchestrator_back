@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 /**
  * Facturation mensuelle d'une application connectée (coût opérateur + 30 %) : UNE ligne par application et par mois (index unique),
  * ce qui rend l'ajout de la ligne de facture Stripe idempotent même après un redémarrage.
- * `costMicros` / `currency` : coût et devise de Twilio. Facturé en euros : coût converti au taux fixe HARX (`usdEurRate`, USD seulement),
+ * `costMicros` / `currency` : coût et devise de Twilio. Facturé en euros : coût converti au taux des minutes HARX (`usdEurRate` = 1, USD seulement),
  * `costEurMicros`, puis + 30 % (`billedCents`, devise `billedCurrency` = 'eur').
  */
 const appBillingPeriodSchema = new mongoose.Schema({

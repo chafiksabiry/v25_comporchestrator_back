@@ -31,14 +31,10 @@ export const MARKUP_PERCENT = 30;
 export const BILLING_CURRENCY = 'eur';
 
 /**
- * Taux fixe USD → EUR de HARX : le même que celui du coût de l'agent IA (variable AI_USD_EUR_RATE, 0,9 par défaut,
- * v25_dash_calls_backend/src/services/aiUsageCost.js). Valeur absente, nulle ou illisible : 0,9.
+ * Taux fixe USD → EUR de HARX : celui des minutes (décision du fondateur du 04/12/2026), c'est-à-dire le même chiffre en dollars et
+ * en euros (recharge de 30 min = 5 en € comme en $, BLOCK_PRICE_CENTS_BY_CURRENCY dans nomadOffers.js) : 1 $ = 1 €.
  */
-export const DEFAULT_USD_EUR_RATE = 0.9;
-export function usdEurRate(env = process.env) {
-  const n = Number(env?.AI_USD_EUR_RATE);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_USD_EUR_RATE;
-}
+export const DEFAULT_USD_EUR_RATE = 1;
 
 /** Coût Twilio (millionièmes, devise Twilio) → millionièmes d'euro. USD : taux fixe ; EUR : tel quel ; autre devise : null (non facturé). */
 export function costMicrosInEur(costMicros, currency, rate = DEFAULT_USD_EUR_RATE) {
@@ -301,7 +297,7 @@ export function defaultDeps() {
       return { customerCurrency: stripeService.getCustomerCurrency, createInvoiceItem: stripeService.createAppUsageInvoiceItem };
     },
     now: () => new Date(),
-    usdEurRate: () => usdEurRate(process.env),
+    usdEurRate: () => DEFAULT_USD_EUR_RATE,
     log: console,
   };
 }

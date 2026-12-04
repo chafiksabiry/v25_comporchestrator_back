@@ -96,7 +96,7 @@ function fakeTwilio({ failOn = null, usage = {} } = {}) {
   };
 }
 
-function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-04T10:00:00Z'), stripe, rate = 0.9 } = {}) {
+function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-04T10:00:00Z'), stripe, rate = 1 } = {}) {
   const ConnectedApp = collection('apps', { asDocs: true });
   const AppBillingPeriod = collection('periods');
   const PhoneNumber = collection('lines');
@@ -232,22 +232,22 @@ test('facturation : coût opérateur + 30 %, arrondi au centime', () => {
     { category: 'calls-inbound', usage: '128', price: '3.15', priceUnit: 'USD' },
     { category: 'phonenumbers', usage: '1', price: '1.15', priceUnit: 'USD' },
     { category: 'sms', usage: '3', price: '0.2', priceUnit: 'USD' },
-  ], { rate: 0.9 });
+  ], { rate: S.DEFAULT_USD_EUR_RATE });
   // Seul le total des appels est facturé ; le numéro (déjà facturé 14,99 €) n'est pas refacturé.
-  // Facturé en euros : 14,1538 $ × 0,9 = 12,73842 € ; × 1,3 = 16,560 € → 1656 centimes d'euro.
+  // Facturé en euros au taux des minutes (1 $ = 1 €) : 14,1538 $ → 14,1538 € ; × 1,3 = 18,39994 € → 1840 centimes d'euro.
   assert.deepEqual(s, {
     outboundMinutes: 342, inboundMinutes: 128, costMicros: 14153800, numbersCostMicros: 1150000, currency: 'usd',
-    usdEurRate: 0.9, costEurMicros: 12738420, billedCents: 1656, billedCurrency: 'eur',
+    usdEurRate: 1, costEurMicros: 14153800, billedCents: 1840, billedCurrency: 'eur',
   });
   // Coût déjà en euros : aucune conversion ; autre devise : non facturable (null) ; aucune consommation : 0 €.
   assert.equal(S.summarizeUsage([{ category: 'calls', usage: '1', price: '10', priceUnit: 'EUR' }]).billedCents, 1300);
   assert.equal(S.summarizeUsage([{ category: 'calls', usage: '1', price: '10', priceUnit: 'GBP' }]).billedCents, null);
   assert.equal(S.summarizeUsage([{ category: 'calls', usage: '0', price: '0', priceUnit: 'GBP' }]).billedCents, 0);
-  // Taux fixe HARX : AI_USD_EUR_RATE (même variable que le coût de l'agent IA), 0,9 par défaut.
-  assert.equal(S.usdEurRate({}), 0.9);
-  assert.equal(S.usdEurRate({ AI_USD_EUR_RATE: '0.92' }), 0.92);
-  assert.equal(S.usdEurRate({ AI_USD_EUR_RATE: 'abc' }), 0.9);
-  assert.equal(S.usdEurRate({ AI_USD_EUR_RATE: '0' }), 0.9);
+  // Taux des minutes HARX : même chiffre en $ et en € (30 min = 5 € = 5 $).
+  assert.equal(S.DEFAULT_USD_EUR_RATE, 1);
+  assert.equal(S.costMicrosInEur(10_000_000, 'usd', S.DEFAULT_USD_EUR_RATE), 10_000_000);
+  // Un autre taux injecté est appliqué tel quel (aucun taux caché).
+  assert.equal(S.summarizeUsage([{ category: 'calls', usage: '1', price: '10', priceUnit: 'USD' }], { rate: 0.5 }).billedCents, 650);
   assert.equal(S.invoiceDescription('Dojoo', '2026-11'), 'Application Dojoo — consommation novembre 2026 (coût opérateur + 30 %)');
   assert.equal(S.previousMonthKey(new Date('2026-01-01T00:30:00Z')), '2025-12');
 });
@@ -290,7 +290,7 @@ test('suspension manuelle : jamais levée par la vérification du plafond ; « R
   assert.equal(resumed.app.status, 'active');
 });
 
-test('facturation mensuelle : une ligne Stripe par application et par mois, idempotente ; facturée en euros au taux fixe HARX', async () => {
+test('facturation mensuelle : une ligne Stripe par application et par mois, idempotente ; facturée en euros au taux des minutes (1 $ = 1 €)', async () => {
   const env = setup({ twilio: fakeTwilio({ usage: { last: { out: 342, in: 128, cost: '14.1538', currency: 'eur' } } }) });
   const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
   env.setNow(new Date('2027-01-01T01:00:00Z')); // décembre facturé au changement de mois (application créée le 04/12/2026)
@@ -309,18 +309,18 @@ test('facturation mensuelle : une ligne Stripe par application et par mois, idem
   assert.equal(env.AppBillingPeriod.rows[0].status, 'invoiced');
   assert.equal(env.AppBillingPeriod.rows[0].month, '2026-12');
 
-  // Twilio en dollars : converti en euros au taux fixe HARX (0,9), puis + 30 %, facturé en euros. 10 $ → 9 € → 11,70 €.
+  // Twilio en dollars : converti au taux des minutes (1 $ = 1 €), puis + 30 %, facturé en euros. 10 $ → 10 € → 13,00 €.
   const env2 = setup({ twilio: fakeTwilio({ usage: { last: { out: 10, in: 0, cost: '10', currency: 'USD' } } }) });
   await env2.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env2.L1) });
   env2.setNow(new Date('2027-01-01T01:00:00Z'));
   const r3 = await env2.service.billPreviousMonth();
   assert.equal(r3.invoiced, 1);
-  assert.equal(env2.invoiceItems[0].amountCents, 1170);
+  assert.equal(env2.invoiceItems[0].amountCents, 1300);
   assert.equal(env2.invoiceItems[0].currency, 'eur');
   const p2 = env2.AppBillingPeriod.rows[0];
   assert.deepEqual(
     { status: p2.status, currency: p2.currency, usdEurRate: p2.usdEurRate, costEurMicros: p2.costEurMicros, billedCents: p2.billedCents, billedCurrency: p2.billedCurrency },
-    { status: 'invoiced', currency: 'usd', usdEurRate: 0.9, costEurMicros: 9000000, billedCents: 1170, billedCurrency: 'eur' },
+    { status: 'invoiced', currency: 'usd', usdEurRate: 1, costEurMicros: 10000000, billedCents: 1300, billedCurrency: 'eur' },
   );
 
   // Devise Twilio ni USD ni EUR : aucun taux décidé, rien n'est facturé.
