@@ -57,7 +57,9 @@ export const READ_USAGE_CATEGORIES = Object.freeze(['calls', 'calls-inbound', 'c
  * Noms relevés le 04/12/2026 dans les PDF de permissions liés depuis https://www.twilio.com/docs/iam/api-keys/restricted-api-keys :
  *  - « Voice Permissions » : /twilio/voice/calls/{create,read,list,update}, /twilio/voice/calls-recordings/{list,read},
  *    /twilio/voice/recordings/{list,read} ;
- *  - « Phone Numbers Permissions » : twilio/phone-numbers/active-numbers/{list,read,update} (IncomingPhoneNumbers).
+ *  - « Phone Numbers Permissions » : twilio/phone-numbers/active-numbers/{list,update} (IncomingPhoneNumbers).
+ *    « active-numbers/read » figure dans le PDF mais l'API Twilio la refuse (« assertion 'twilio/phone-numbers/active-numbers/read' is
+ *    invalid », recette 04/12/2026) : retirée ; « list » suffit pour retrouver le numéro, « update » pour régler son webhook.
  * Format { allow: [...] } relevé dans l'exemple « createRestrictedKey » de https://www.twilio.com/docs/iam/api-keys/key-resource-v1.
  * Volontairement ABSENTS : active-numbers/create et /delete (achat, résiliation de numéro), available-numbers (recherche),
  * regulatory-compliance, iam (gestion des clés), comptes.
@@ -76,10 +78,33 @@ export const APP_KEY_POLICY = Object.freeze({
     '/twilio/voice/recordings/list',
     '/twilio/voice/recordings/read',
     'twilio/phone-numbers/active-numbers/list',
-    'twilio/phone-numbers/active-numbers/read',
     'twilio/phone-numbers/active-numbers/update',
   ]),
 });
+
+/** Droit que Twilio déclare invalide (« assertion 'X' is invalid ») ; null sinon. */
+export function invalidAssertion(error) {
+  const m = String(error?.message || '').match(/assertion '([^']+)' is invalid/i);
+  return m ? m[1] : null;
+}
+
+/**
+ * Création de la clé restreinte. Si Twilio déclare un droit invalide, la clé est recréée SANS ce droit (jamais avec un droit de plus) et
+ * le retrait est journalisé en erreur, pour corriger APP_KEY_POLICY. Au plus 3 retraits ; toute autre erreur remonte telle quelle.
+ */
+export async function createRestrictedKey(t, accountSid, friendlyName, log = console) {
+  let allow = [...APP_KEY_POLICY.allow];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await t.createKey(accountSid, friendlyName, { allow });
+    } catch (e) {
+      const bad = invalidAssertion(e);
+      if (!bad || !allow.includes(bad) || attempt >= 3) throw e;
+      allow = allow.filter((p) => p !== bad);
+      log.error?.(`[applications] droit refusé par Twilio, retiré de la clé : ${bad}`);
+    }
+  }
+}
 
 /** SID de la clé créée sans ses droits, lu dans le message d'erreur Twilio ; null sinon. */
 export function orphanKeySid(error) {
@@ -427,7 +452,7 @@ export function createConnectedAppsService(overrides = {}) {
         log.warn?.(`[applications] réglages HARX non retirés du numéro déplacé (${app._id}) : ${e?.message || e}`);
       }
       // 5. Clé restreinte (secret rendu une seule fois, jamais enregistré).
-      const key = await t.createKey(sub.sid, `${checkedName.value} (HARX)`, APP_KEY_POLICY);
+      const key = await createRestrictedKey(t, sub.sid, `${checkedName.value} (HARX)`, log);
       done.keySid = key.sid;
       app.apiKeySid = key.sid;
       app.status = 'active';
@@ -463,7 +488,7 @@ export function createConnectedAppsService(overrides = {}) {
   async function rotateSecret(companyId, appId) {
     const app = await loadApp(companyId, appId);
     const t = await tw();
-    const key = await t.createKey(app.subaccountSid, `${app.name} (HARX)`, APP_KEY_POLICY).catch((e) => {
+    const key = await createRestrictedKey(t, app.subaccountSid, `${app.name} (HARX)`, log).catch((e) => {
       fail(502, 'APP_KEY_CREATE_FAILED', "Le nouveau secret n'a pas pu être créé. L'ancien reste valable : réessayez.", { twilioCode: e?.code || null });
     });
     const old = app.apiKeySid;
