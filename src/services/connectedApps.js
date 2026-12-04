@@ -27,6 +27,27 @@ import { config } from '../config/env.js';
 /** Marge HARX sur le coût opérateur (décision du fondateur : coût Twilio + 30 %). */
 export const MARKUP_PERCENT = 30;
 
+/** Devise de facturation des applications connectées : toujours l'euro (décision du fondateur du 04/12/2026). */
+export const BILLING_CURRENCY = 'eur';
+
+/**
+ * Taux fixe USD → EUR de HARX : le même que celui du coût de l'agent IA (variable AI_USD_EUR_RATE, 0,9 par défaut,
+ * v25_dash_calls_backend/src/services/aiUsageCost.js). Valeur absente, nulle ou illisible : 0,9.
+ */
+export const DEFAULT_USD_EUR_RATE = 0.9;
+export function usdEurRate(env = process.env) {
+  const n = Number(env?.AI_USD_EUR_RATE);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_USD_EUR_RATE;
+}
+
+/** Coût Twilio (millionièmes, devise Twilio) → millionièmes d'euro. USD : taux fixe ; EUR : tel quel ; autre devise : null (non facturé). */
+export function costMicrosInEur(costMicros, currency, rate = DEFAULT_USD_EUR_RATE) {
+  const c = String(currency || '').toLowerCase();
+  if (c === 'eur') return Math.round(Number(costMicros) || 0);
+  if (c === 'usd') return Math.round((Number(costMicros) || 0) * rate);
+  return null;
+}
+
 /**
  * Catégories des Usage Records facturées. Seul le total `calls` (appels entrants + sortants) est facturé : le numéro lui-même
  * (catégorie `phonenumbers`, débitée par Twilio au sous-compte après le déplacement) est déjà facturé au client comme numéro
@@ -120,27 +141,35 @@ export function billedCentsFromCostMicros(costMicros, markupPercent = MARKUP_PER
 
 /**
  * Résumé d'une liste de Usage Records (format du SDK Twilio : category, usage, usageUnit, price, priceUnit).
- * @returns {{ outboundMinutes, inboundMinutes, costMicros, numbersCostMicros, billedCents, currency }}
+ * `costMicros` et `currency` : coût et devise de Twilio, tels quels. `billedCents` : montant facturé EN EUROS (centimes), coût converti
+ * au taux fixe (`usdEurRate`) puis + 30 % ; devise Twilio autre que USD ou EUR : `billedCents` = null (rien n'est facturé).
+ * @returns {{ outboundMinutes, inboundMinutes, costMicros, numbersCostMicros, currency, usdEurRate, costEurMicros, billedCents, billedCurrency }}
  */
-export function summarizeUsage(records = []) {
+export function summarizeUsage(records = [], { rate = DEFAULT_USD_EUR_RATE } = {}) {
   const by = new Map();
   for (const r of records || []) if (r && READ_USAGE_CATEGORIES.includes(r.category)) by.set(r.category, r);
   const minutes = (cat) => Math.round(Number(by.get(cat)?.usage) || 0);
   const costMicros = BILLED_USAGE_CATEGORIES.reduce((sum, cat) => sum + toMicros(by.get(cat)?.price), 0);
   const currencyRow = BILLED_USAGE_CATEGORIES.map((c) => by.get(c)).find((r) => r?.priceUnit) || [...by.values()].find((r) => r?.priceUnit);
+  const currency = currencyRow?.priceUnit ? String(currencyRow.priceUnit).toLowerCase() : null;
+  // Aucune consommation : devise sans importance, 0 €.
+  const costEurMicros = costMicros === 0 ? 0 : costMicrosInEur(costMicros, currency, rate);
   return {
     outboundMinutes: minutes('calls-outbound'),
     inboundMinutes: minutes('calls-inbound'),
     costMicros,
     numbersCostMicros: toMicros(by.get('phonenumbers')?.price),
-    billedCents: billedCentsFromCostMicros(costMicros),
-    // Devise de Twilio telle quelle (ex. 'usd') : aucune conversion n'est faite (décision ouverte, voir le rapport).
-    currency: currencyRow?.priceUnit ? String(currencyRow.priceUnit).toLowerCase() : null,
+    currency,
+    usdEurRate: currency === 'usd' ? rate : null,
+    costEurMicros,
+    billedCents: costEurMicros === null ? null : billedCentsFromCostMicros(costEurMicros),
+    billedCurrency: BILLING_CURRENCY,
   };
 }
 
 /** Plafond atteint ? null = sans plafond (jamais atteint). */
-export const capReached = (billedCents, capCents) => capCents !== null && capCents !== undefined && Number(billedCents) >= Number(capCents);
+export const capReached = (billedCents, capCents) => capCents !== null && capCents !== undefined && billedCents !== null && billedCents !== undefined
+  && Number(billedCents) >= Number(capCents);
 
 /** Plafond saisi : entier ≥ 0, ou null (sans plafond). */
 export function validateCap(value) {
@@ -272,6 +301,7 @@ export function defaultDeps() {
       return { customerCurrency: stripeService.getCustomerCurrency, createInvoiceItem: stripeService.createAppUsageInvoiceItem };
     },
     now: () => new Date(),
+    usdEurRate: () => usdEurRate(process.env),
     log: console,
   };
 }
@@ -299,7 +329,7 @@ export function createConnectedAppsService(overrides = {}) {
     if (!app.subaccountSid) return null;
     try {
       const t = await tw();
-      const s = summarizeUsage(await t.usage(app.subaccountSid, period));
+      const s = summarizeUsage(await t.usage(app.subaccountSid, period), { rate: deps.usdEurRate() });
       return { month: period === 'last' ? previousMonthKey(deps.now()) : monthKey(deps.now()), ...s };
     } catch (e) {
       log.warn?.(`[applications] consommation illisible (${app._id}) : ${e?.message || e}`);
@@ -485,7 +515,7 @@ export function createConnectedAppsService(overrides = {}) {
     const reached = capReached(usage.billedCents, app.monthlyCapCents);
     if (app.status === 'active' && reached) {
       await setStatus(app, 'suspended', 'cap');
-      log.warn?.(`[applications] plafond atteint, application suspendue (${app._id}) : ${usage.billedCents} ≥ ${app.monthlyCapCents} (${usage.currency || '?'}).`);
+      log.warn?.(`[applications] plafond atteint, application suspendue (${app._id}) : ${usage.billedCents} ≥ ${app.monthlyCapCents} centimes d'euro.`);
       return 'suspended';
     }
     if (app.status === 'suspended' && app.suspendedReason === 'cap' && !reached) {
@@ -575,7 +605,8 @@ export function createConnectedAppsService(overrides = {}) {
       if (!usage) { result.failed += 1; continue; }
       const description = invoiceDescription(app.name, month);
       const base = {
-        appId: app._id, companyId: app.companyId, month, costMicros: usage.costMicros, billedCents: usage.billedCents, currency: usage.currency,
+        appId: app._id, companyId: app.companyId, month, costMicros: usage.costMicros, currency: usage.currency, usdEurRate: usage.usdEurRate, costEurMicros: usage.costEurMicros,
+        billedCents: usage.billedCents ?? 0, billedCurrency: BILLING_CURRENCY,
         outboundMinutes: usage.outboundMinutes, inboundMinutes: usage.inboundMinutes, description,
       };
       let period;
@@ -588,21 +619,28 @@ export function createConnectedAppsService(overrides = {}) {
         throw e;
       }
       const markPeriod = (status, extra = {}) => AppBillingPeriod.updateOne({ _id: period._id }, { $set: { status, ...extra } });
+      if (usage.billedCents === null) {
+        // Devise Twilio ni USD ni EUR : aucun taux décidé, rien n'est facturé.
+        await markPeriod('currency_mismatch', { error: `Devise Twilio ${usage.currency || '?'} : aucun taux de conversion vers l'euro` });
+        result.mismatch += 1;
+        log.warn?.(`[applications] devise Twilio non convertible (${app._id}, ${month}) : ${usage.currency || '?'} ; non facturé.`);
+        continue;
+      }
       if (usage.billedCents <= 0) { await markPeriod('nothing_to_bill'); result.nothing += 1; continue; }
       try {
         const target = await deps.billingTarget(app.companyId);
         if (!target?.customerId) { await markPeriod('no_customer'); result.failed += 1; log.warn?.(`[applications] aucun client Stripe actif pour ${app.companyId} (${month}).`); continue; }
         const stripe = await deps.stripe();
         const customerCurrency = await stripe.customerCurrency(target.customerId);
-        if (customerCurrency && usage.currency && customerCurrency !== usage.currency) {
-          // Aucune conversion inventée : rien n'est facturé, la période attend une décision (voir le rapport).
-          await markPeriod('currency_mismatch', { error: `Devise Twilio ${usage.currency} ≠ devise du client ${customerCurrency}` });
+        if (customerCurrency && customerCurrency !== BILLING_CURRENCY) {
+          // Facturation en euros uniquement : un client Stripe déjà dans une autre devise ne peut pas recevoir une ligne en euros.
+          await markPeriod('currency_mismatch', { error: `Client Stripe en ${customerCurrency} : la consommation est facturée en eur` });
           result.mismatch += 1;
-          log.warn?.(`[applications] devise différente (${app._id}, ${month}) : Twilio ${usage.currency}, client ${customerCurrency} ; non facturé.`);
+          log.warn?.(`[applications] client Stripe en ${customerCurrency} (${app._id}, ${month}) : facturation en euros impossible ; non facturé.`);
           continue;
         }
         const item = await stripe.createInvoiceItem({
-          customerId: target.customerId, subscriptionId: target.subscriptionId, amountCents: usage.billedCents, currency: usage.currency,
+          customerId: target.customerId, subscriptionId: target.subscriptionId, amountCents: usage.billedCents, currency: BILLING_CURRENCY,
           description, metadata: { kind: 'connected_app_usage', appId: String(app._id), companyId: String(app.companyId), month },
           idempotencyKey: `connected-app-${app._id}-${month}`,
         });
