@@ -1,0 +1,15 @@
+import express from 'express';
+import { connectedAppsController as c } from '../controllers/connectedAppsController.js';
+import { authenticate } from '../middleware/auth.js';
+
+// Applications connectées (04/12/2026) : titulaire de l'entreprise seulement (contrôlé dans le contrôleur par guardCompanyAccess ownerOnly).
+const router = express.Router();
+router.get('/', authenticate, c.list);
+router.post('/', authenticate, c.create);
+router.post('/:id/secret', authenticate, c.rotateSecret);
+router.post('/:id/suspend', authenticate, c.suspend);
+router.post('/:id/resume', authenticate, c.resume);
+router.put('/:id/cap', authenticate, c.setCap);
+router.delete('/:id', authenticate, c.remove);
+
+export const connectedAppsRoutes = router;

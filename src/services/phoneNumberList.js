@@ -60,7 +60,7 @@ export function scopeForListing(req, access) {
  * (lignes historiques sans champ). Une secrétaire ne reçoit rien de plus. Lecture seule : aucune migration en base.
  * @param {{access?: Function, find?: Function, limits?: Function}} [deps] injectables pour les tests
  */
-export async function listLinesFor(req, { access = callerAccess, find = (companyId) => PhoneNumber.find({ companyId }).sort({ createdAt: -1 }).lean(), limits = loadCompanyPlanLimits } = {}) {
+export async function listLinesFor(req, { access = callerAccess, find = (companyId) => PhoneNumber.find({ companyId, connectedAppId: null }).sort({ createdAt: -1 }).lean(), limits = loadCompanyPlanLimits } = {}) {
   const u = req.user || {};
   const isService = !u.userId && !u.id && u.service;
   const { companyId, role } = scopeForListing(req, isService ? null : await access(req));
@@ -69,7 +69,8 @@ export async function listLinesFor(req, { access = callerAccess, find = (company
     if (role === 'service') { const e = new Error('companyId is required'); e.status = 400; throw e; }
     return [];
   }
-  const rows = (await find(companyId)).filter((l) => String(l.companyId) === String(companyId));
+  // Un numéro attribué à une application connectée n'est plus une ligne HARX : ni listé, ni proposé au softphone.
+  const rows = (await find(companyId)).filter((l) => String(l.companyId) === String(companyId) && !l.connectedAppId);
   if (role === 'agent') return rows.map(agentLineView);
   // Affectation : une panne de lecture du forfait ne casse jamais la liste (les lignes sont alors listées sans rôle déduit).
   let kind = 'other';

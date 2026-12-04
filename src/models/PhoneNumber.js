@@ -186,6 +186,19 @@ const phoneNumberSchema = new mongoose.Schema({
     type: Date,
     default: null
   },
+  // Application connectée (04/12/2026) : le numéro est déplacé dans le sous-compte Twilio d'une application externe (ex. Dojoo).
+  // Tant que ce champ est posé, HARX ne l'utilise plus (ni accueil, ni softphone, ni liste des lignes) ; status vaut 'connected_app'
+  // et l'ancien statut est gardé dans connectedAppPreviousStatus pour être rétabli à la suppression de l'application. La ligne reste
+  // facturée comme numéro supplémentaire (son abonnement Stripe n'est pas touché).
+  connectedAppId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'ConnectedApp',
+    default: null
+  },
+  connectedAppPreviousStatus: {
+    type: String,
+    default: undefined
+  },
   createdAt: {
     type: Date,
     default: Date.now

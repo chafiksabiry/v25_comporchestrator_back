@@ -35,6 +35,8 @@ import { startIntegrationsWorker } from './src/integrations/runtime.js';
 import { internalRoutes } from './src/routes/internal.js';
 import { aiAgentRoutes } from './src/routes/aiAgent.js';
 import { lineCapacityRoutes } from './src/routes/lineCapacity.js';
+import { connectedAppsRoutes } from './src/routes/connectedApps.js';
+import { connectedAppsService } from './src/services/connectedApps.js';
 import { purgeExpiredBenchRecordings, migrateAiAgentSettings } from './src/services/aiInbound.js';
 import { companyNotificationRoutes } from './src/routes/companyNotifications.js';
 import { createWhatsAppModule } from './src/whatsapp/index.js';
@@ -219,6 +221,8 @@ app.use('/api/payments/checkout', paymentCheckoutRoutes);
 app.use('/api/internal', internalRoutes);
 app.use('/api/ai-agent', aiAgentRoutes);
 app.use('/api/line-capacity', lineCapacityRoutes);
+// Applications connectées (04/12/2026) : sous-compte Twilio, numéro et clé restreinte par application externe (titulaire seulement).
+app.use('/api/connected-apps', connectedAppsRoutes);
 app.use('/api/integrations', integrationsRoutes);
 app.use('/api/public/v1', publicApiRoutes);
 app.use('/api/inbound-settings', inboundSettingsRoutes);
@@ -353,6 +357,21 @@ setInterval(() => {
   if (mongoose.connection.readyState !== 1) return;
   expireTravelers().catch((err) => console.warn('[nomad-traveler-cron]', err?.message || err));
 }, 15 * 60 * 1000);
+
+// Applications connectées : plafond mensuel vérifié toutes les 15 min (suspension du sous-compte au-delà, reprise sous le plafond) ;
+// facturation du mois écoulé (coût opérateur + 30 %) toutes les heures, idempotente par application et par mois (AppBillingPeriod).
+setInterval(() => {
+  if (mongoose.connection.readyState !== 1) return;
+  connectedAppsService().checkCaps()
+    .then((r) => { if (r.suspended || r.resumed || r.failed) console.log('[applications] plafonds :', JSON.stringify(r)); })
+    .catch((err) => console.warn('[applications-plafond-cron]', err?.message || err));
+}, 15 * 60 * 1000);
+setInterval(() => {
+  if (mongoose.connection.readyState !== 1) return;
+  connectedAppsService().billPreviousMonth()
+    .then((r) => { if (r.invoiced || r.mismatch || r.failed) console.log('[applications] facturation :', JSON.stringify(r)); })
+    .catch((err) => console.warn('[applications-facturation-cron]', err?.message || err));
+}, 60 * 60 * 1000);
 
 // Métadonnées des produits Stripe (dont phone_line_price_cents) -> forfaits : au démarrage puis toutes les 6 h, en plus du
 // webhook product.updated, pour qu'un webhook manqué ne laisse pas un prix de ligne périmé.
