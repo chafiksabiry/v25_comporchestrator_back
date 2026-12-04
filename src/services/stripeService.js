@@ -787,6 +787,25 @@ export const stripeService = {
    * décalé à `firstCycleAt` (le 1er mois est déjà payé à l'achat) sans prorata. `error_if_incomplete` : Stripe lève si
    * le client ne peut pas être débité plus tard ; la clé d'idempotence évite tout doublon en cas de nouvel essai.
    */
+  /**
+   * Applications connectées (04/12/2026) : consommation du mois écoulé (coût opérateur + 30 %) ajoutée comme ligne en attente sur le
+   * client Stripe, rattachée à son abonnement d'offre (`subscription`) : elle est prélevée avec la prochaine facture de cet abonnement.
+   * La clé d'idempotence (application + mois) évite tout doublon en cas de nouvel essai.
+   */
+  createAppUsageInvoiceItem: async ({ customerId, subscriptionId = null, amountCents, currency, description, metadata = {}, idempotencyKey }) => {
+    return getStripe().invoiceItems.create(
+      {
+        customer: customerId,
+        amount: amountCents,
+        currency: String(currency).toLowerCase(),
+        description,
+        metadata,
+        ...(subscriptionId ? { subscription: subscriptionId } : {}),
+      },
+      idempotencyKey ? { idempotencyKey } : undefined
+    );
+  },
+
   getPhoneLinePriceAmounts,
   resetPhoneLinePriceAmountsCache,
 
