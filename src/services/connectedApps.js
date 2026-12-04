@@ -61,9 +61,9 @@ export const READ_USAGE_CATEGORIES = Object.freeze(['calls', 'calls-inbound', 'c
  * Format { allow: [...] } relevé dans l'exemple « createRestrictedKey » de https://www.twilio.com/docs/iam/api-keys/key-resource-v1.
  * Volontairement ABSENTS : active-numbers/create et /delete (achat, résiliation de numéro), available-numbers (recherche),
  * regulatory-compliance, iam (gestion des clés), comptes.
- * NON VÉRIFIÉ : le PDF « Phone Numbers » écrit les permissions SANS barre oblique initiale (« twilio/phone-numbers/... ») alors que
- * l'exemple de la documentation et le PDF « Voice » l'ont (« /twilio/... ») ; la forme avec barre est retenue pour toutes. À confirmer
- * lors du premier essai réel (une permission inconnue fait échouer la création de la clé, rien n'est alors donné au client).
+ * Écriture EXACTE de chaque PDF (vérifiée le 04/12/2026) : les droits Voix commencent par « /twilio/voice/… », les droits Numéros
+ * par « twilio/phone-numbers/… » SANS barre oblique initiale. Une barre ajoutée aux droits Numéros a fait refuser la clé par Twilio en
+ * recette (« bad request when creating policy/assignment for key SK… », 04/12/2026).
  */
 export const APP_KEY_POLICY = Object.freeze({
   allow: Object.freeze([
@@ -75,11 +75,17 @@ export const APP_KEY_POLICY = Object.freeze({
     '/twilio/voice/calls-recordings/read',
     '/twilio/voice/recordings/list',
     '/twilio/voice/recordings/read',
-    '/twilio/phone-numbers/active-numbers/list',
-    '/twilio/phone-numbers/active-numbers/read',
-    '/twilio/phone-numbers/active-numbers/update',
+    'twilio/phone-numbers/active-numbers/list',
+    'twilio/phone-numbers/active-numbers/read',
+    'twilio/phone-numbers/active-numbers/update',
   ]),
 });
+
+/** SID de la clé créée sans ses droits, lu dans le message d'erreur Twilio ; null sinon. */
+export function orphanKeySid(error) {
+  const m = String(error?.message || '').match(/policy\/assignment for key (SK[0-9a-f]{32})/i);
+  return m ? m[1] : null;
+}
 
 /** Réglages voix / SMS HARX relevés sur le numéro avant son départ, rétablis à son retour dans le compte principal. */
 const VOICE_FIELDS = ['voiceUrl', 'voiceMethod', 'voiceFallbackUrl', 'voiceApplicationSid', 'statusCallback', 'smsUrl', 'smsMethod', 'smsApplicationSid'];
@@ -242,8 +248,15 @@ export function twilioOpsFrom(client, mainAccountSid) {
     updateNumber: async (accountSid, pnSid, fields) => { await acct(accountSid).incomingPhoneNumbers(pnSid).update(fields); },
     // POST https://iam.twilio.com/v1/Keys (AccountSid, FriendlyName, KeyType=restricted, Policy). Le secret n'est rendu qu'ici.
     createKey: async (accountSid, friendlyName, policy) => {
-      const k = await client.iam.v1.newApiKey.create({ accountSid, friendlyName: friendlyName.slice(0, 64), keyType: 'restricted', policy });
-      return { sid: k.sid, secret: k.secret };
+      try {
+        const k = await client.iam.v1.newApiKey.create({ accountSid, friendlyName: friendlyName.slice(0, 64), keyType: 'restricted', policy });
+        return { sid: k.sid, secret: k.secret };
+      } catch (e) {
+        // Twilio peut créer la clé puis refuser ses droits (« … policy/assignment for key SK… ») : la clé orpheline est supprimée.
+        const orphan = orphanKeySid(e);
+        if (orphan) await client.iam.v1.apiKey(orphan).remove().catch(() => {});
+        throw e;
+      }
     },
     // DELETE https://iam.twilio.com/v1/Keys/{sid}. NON VÉRIFIÉ : suppression d'une clé d'un SOUS-compte avec les identifiants du compte
     // principal ; repli sur DELETE /2010-04-01/Accounts/{sub}/Keys/{sid}.
