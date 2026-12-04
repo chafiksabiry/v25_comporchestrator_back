@@ -249,7 +249,7 @@ export async function fulfillTravelerPurchase(payment, deps = {}) {
   const companyId = String(payment.companyId);
   const userId = String(payment.meta?.userId || '');
   if (!userId) throw new Error('Traveler payment without userId');
-  // Montant et devise contrôlés contre le prix du pays du numéro (Canada 14,99 $ US, autres 9,99) : jamais un autre montant.
+  // Montant et devise contrôlés contre le prix du pays du numéro (Canada 14,99 $ CA, autres 9,99) : jamais un autre montant.
   const expected = travelerPriceFor(payment.meta?.chosenNumber?.country || travelerNumberCountry(payment.meta?.chosenNumber?.phoneNumber));
   if (!expected || Number(payment.amount) !== expected.cents || String(payment.currency || '').toUpperCase() !== expected.currency) throw new Error('TRAVELER_AMOUNT_MISMATCH');
   const plan = await (deps.ensurePlan || ensureTravelerPlan)();
@@ -473,8 +473,7 @@ export async function expireTravelers({ now = Date.now(), dryRun = String(proces
   return out;
 }
 
-/** Devise d'un paiement Traveler : €, $ ou £ (même chiffre ; dollar canadien -> dollar américain, aucun montant CAD décidé) ; sinon EUR. */
+/** Devise d'un paiement Traveler : €, $, £ ou $ CA (Canada 14,99 $ CA, décision du 04/12/2026) ; sinon EUR. */
 export function travelerCurrency(asked, fallback) {
-  const cad = (c) => (String(c ?? '').trim().toUpperCase() === 'CAD' ? 'USD' : c);
-  return offerCurrency(cad(asked)) || offerCurrency(cad(fallback)) || 'EUR';
+  return offerCurrency(asked) || offerCurrency(fallback) || 'EUR';
 }

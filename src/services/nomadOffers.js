@@ -36,13 +36,14 @@ export const includedMinutesForTier = (tier) => INCLUDED_MINUTES_BY_TIER[tier] ?
 export const TRAVELER_PRICE_CENTS = 999;
 /**
  * Prix et devise d'un achat Traveler selon le pays du NUMÉRO (décisions du fondateur du 27/11/2026) : États-Unis 9,99 $, Royaume-Uni
- * 9,99 £, France 9,99 €, Canada 14,99 $ US (payé en dollars américains). Le serveur n'encaisse jamais un autre montant.
+ * 9,99 £, France 9,99 €, Canada 14,99 $ CA (dollars canadiens, décision du fondateur du 04/12/2026, qui remplace « 14,99 $ US »).
+ * Le serveur n'encaisse jamais un autre montant.
  */
-export const TRAVELER_PRICES = Object.freeze({ US: { cents: 999, currency: 'USD' }, CA: { cents: 1499, currency: 'USD' }, GB: { cents: 999, currency: 'GBP' }, FR: { cents: 999, currency: 'EUR' } });
+export const TRAVELER_PRICES = Object.freeze({ US: { cents: 999, currency: 'USD' }, CA: { cents: 1499, currency: 'CAD' }, GB: { cents: 999, currency: 'GBP' }, FR: { cents: 999, currency: 'EUR' } });
 export const travelerPriceFor = (country) => TRAVELER_PRICES[String(country || '').trim().toUpperCase().replace(/^UK$/, 'GB')] || null;
 export const TRAVELER_DAYS = 21;
 export const TRAVELER_DURATION_MS = TRAVELER_DAYS * 24 * 60 * 60 * 1000;
-export const OFFER_CURRENCIES = Object.freeze(['EUR', 'USD', 'GBP']);
+export const OFFER_CURRENCIES = Object.freeze(['EUR', 'USD', 'GBP', 'CAD']);
 
 /** Recharges : tranche de 30 min pour 5 ; trois choix proposés ; plafond d'une recharge (garde-fou). */
 export const MINUTE_BLOCK = Object.freeze({ minutes: 30, priceCents: 500 });
@@ -134,5 +135,5 @@ export const VISA_EXEMPT_COUNTRIES = Object.freeze([
 /** Visa exigé pour cette nationalité (ISO alpha-2) ? Nationalité inconnue : visa exigé (jamais d'exemption devinée). */
 export const travelerVisaRequired = (nationality) => !VISA_EXEMPT_COUNTRIES.includes(iso(nationality));
 
-/** Devise d'une offre (€, $, £ : même chiffre) ; autre devise : null. */
+/** Devise d'une offre (€, $, £, $ CA) ; autre devise : null. */
 export const offerCurrency = (currency) => { const c = String(currency ?? '').trim().toUpperCase(); return OFFER_CURRENCIES.includes(c) ? c : null; };

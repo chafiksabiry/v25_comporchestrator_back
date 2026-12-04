@@ -368,7 +368,7 @@ export const paymentCheckoutController = {
       if (availability.unknown) return res.status(503).json({ error: 'NUMBER_CHECK_UNAVAILABLE', code: 'NUMBER_CHECK_UNAVAILABLE', retryable: true });
       if (!availability.available) return res.status(409).json({ error: 'NUMBER_NO_LONGER_AVAILABLE', code: 'NUMBER_NO_LONGER_AVAILABLE' });
       if (!stripeService.isConfigured()) return res.status(503).json({ error: 'Stripe not configured', code: 'STRIPE_UNAVAILABLE' });
-      // Prix et devise fixés par le pays du numéro choisi (Canada : 14,99 $ US ; US 9,99 $ ; UK 9,99 £ ; FR 9,99 €), jamais par la demande.
+      // Prix et devise fixés par le pays du numéro choisi (Canada : 14,99 $ CA ; US 9,99 $ ; UK 9,99 £ ; FR 9,99 €), jamais par la demande.
       const price = travelerPriceFor(gate.chosen.country);
       if (!price) return res.status(400).json({ error: 'TRAVELER_NUMBER_NOT_ALLOWED', code: 'TRAVELER_NUMBER_NOT_ALLOWED' });
       const currency = price.currency;
