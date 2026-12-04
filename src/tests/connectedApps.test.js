@@ -460,3 +460,23 @@ test('liste des lignes HARX : un numéro attribué à une application connectée
   const out = await listLinesFor(req, { access: async () => ({ companyId: C1, role: 'owner', companyIds: [C1] }), find: async () => rows, limits: async () => ({}) });
   assert.deepEqual(out.map((l) => l.phoneNumber), ['+33188000003']);
 });
+
+test('clé : droit déclaré invalide par Twilio retiré puis clé recréée sans lui (jamais de droit en plus) ; « read » des numéros absent', async () => {
+  assert.ok(!S.APP_KEY_POLICY.allow.includes('twilio/phone-numbers/active-numbers/read'));
+  const seen = [];
+  const errors = [];
+  const t = { createKey: async (sid, name, policy) => {
+    seen.push(policy.allow);
+    if (policy.allow.includes('twilio/phone-numbers/active-numbers/update')) throw new Error("assertion 'twilio/phone-numbers/active-numbers/update' is invalid");
+    return { sid: 'SKok', secret: 'x' };
+  } };
+  const key = await S.createRestrictedKey(t, 'ACsub', 'Dojoo (HARX)', { error: (m) => errors.push(m) });
+  assert.equal(key.sid, 'SKok');
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[1], S.APP_KEY_POLICY.allow.filter((p) => p !== 'twilio/phone-numbers/active-numbers/update'));
+  assert.match(errors[0], /retiré de la clé : twilio\/phone-numbers\/active-numbers\/update/);
+  // Toute autre erreur remonte sans nouvel essai.
+  let n = 0;
+  await assert.rejects(S.createRestrictedKey({ createKey: async () => { n += 1; throw new Error('boom'); } }, 'ACsub', 'X', {}), /boom/);
+  assert.equal(n, 1);
+});
