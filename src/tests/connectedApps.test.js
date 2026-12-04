@@ -480,3 +480,43 @@ test('clé : droit déclaré invalide par Twilio retiré puis clé recréée san
   await assert.rejects(S.createRestrictedKey({ createKey: async () => { n += 1; throw new Error('boom'); } }, 'ACsub', 'X', {}), /boom/);
   assert.equal(n, 1);
 });
+
+test('twilioOpsFrom : la clé d’un sous-compte est créée avec les identifiants de ce sous-compte, pas ceux du compte principal', async () => {
+  const S = await import('../services/connectedApps.js');
+  const seen = [];
+  const iamOf = (who) => ({ v1: {
+    newApiKey: { create: async (p) => { seen.push({ who, op: 'create', p }); return { sid: 'SKnew', secret: 'sec' }; } },
+    apiKey: (sid) => ({ remove: async () => { seen.push({ who, op: 'remove', sid }); } }),
+  } });
+  const main = {
+    iam: iamOf('main'),
+    api: { v2010: { accounts: (sid) => ({ fetch: async () => ({ sid, authToken: 'tok-sub' }) }) } },
+  };
+  const made = [];
+  const ops = S.twilioOpsFrom(main, 'ACmain', (sid, token) => { made.push([sid, token]); return { iam: iamOf(`sub:${sid}`) }; });
+  const k = await ops.createKey('ACsub', 'App (HARX)', { allow: ['/twilio/voice/calls/create'] });
+  assert.deepEqual(k, { sid: 'SKnew', secret: 'sec' });
+  assert.deepEqual(made, [['ACsub', 'tok-sub']]);
+  assert.equal(seen[0].who, 'sub:ACsub');
+  assert.equal(seen[0].p.accountSid, 'ACsub');
+  assert.equal(seen[0].p.keyType, 'restricted');
+  await ops.deleteKey('ACsub', 'SKnew');
+  assert.equal(seen[1].who, 'sub:ACsub');
+  // Compte principal : son propre client, sans lecture de jeton.
+  await ops.createKey('ACmain', 'X', { allow: [] });
+  assert.equal(seen[2].who, 'main');
+  assert.equal(made.length, 2); // createKey + deleteKey du sous-compte ; aucun pour le compte principal
+});
+
+test('twilioOpsFrom : clé créée puis droits refusés → la clé orpheline est supprimée avec le même client (sous-compte)', async () => {
+  const S = await import('../services/connectedApps.js');
+  const removed = [];
+  const sub = { iam: { v1: {
+    newApiKey: { create: async () => { throw new Error(`bad request when creating policy/assignment for key SK${'a'.repeat(32)}`); } },
+    apiKey: (sid) => ({ remove: async () => { removed.push(sid); } }),
+  } } };
+  const main = { iam: { v1: {} }, api: { v2010: { accounts: () => ({ fetch: async () => ({ authToken: 't' }) }) } } };
+  const ops = S.twilioOpsFrom(main, 'ACmain', () => sub);
+  await assert.rejects(ops.createKey('ACsub', 'X', { allow: [] }), /policy\/assignment/);
+  assert.deepEqual(removed, [`SK${'a'.repeat(32)}`]);
+});
