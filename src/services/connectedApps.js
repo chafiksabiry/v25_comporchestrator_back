@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import twilio from 'twilio';
 import { config } from '../config/env.js';
 
 /**
@@ -246,8 +247,18 @@ export function appView(app, usage = null) {
  * @param {object} client client Twilio du compte principal (phoneNumberService.twilioClient)
  * @param {string} mainAccountSid
  */
-export function twilioOpsFrom(client, mainAccountSid) {
+export function twilioOpsFrom(client, mainAccountSid, makeClient = (sid, token) => twilio(sid, token)) {
   const acct = (sid) => client.api.v2010.accounts(sid);
+  // Client authentifié AU NOM du compte visé : la clé d'un sous-compte est créée avec les identifiants de ce sous-compte (SID + jeton,
+  // lus par le compte principal : GET /2010-04-01/Accounts/{sub} renvoie auth_token au compte parent). Avec les identifiants du compte
+  // principal, Twilio crée la clé puis refuse ses droits (« bad request when creating policy/assignment », recette 04/12/2026, même avec
+  // les seuls droits Voix conformes au PDF). NON VÉRIFIÉ avant la recette : que cette authentification lève l'erreur.
+  const clientFor = async (accountSid) => {
+    if (!accountSid || accountSid === mainAccountSid) return client;
+    const a = await acct(accountSid).fetch();
+    if (!a?.authToken) throw new Error(`jeton du sous-compte ${accountSid} illisible`);
+    return makeClient(accountSid, a.authToken);
+  };
   return {
     mainAccountSid,
     // POST /2010-04-01/Accounts (FriendlyName) : sous-compte du compte principal.
@@ -273,20 +284,21 @@ export function twilioOpsFrom(client, mainAccountSid) {
     updateNumber: async (accountSid, pnSid, fields) => { await acct(accountSid).incomingPhoneNumbers(pnSid).update(fields); },
     // POST https://iam.twilio.com/v1/Keys (AccountSid, FriendlyName, KeyType=restricted, Policy). Le secret n'est rendu qu'ici.
     createKey: async (accountSid, friendlyName, policy) => {
+      const c = await clientFor(accountSid);
       try {
-        const k = await client.iam.v1.newApiKey.create({ accountSid, friendlyName: friendlyName.slice(0, 64), keyType: 'restricted', policy });
+        const k = await c.iam.v1.newApiKey.create({ accountSid, friendlyName: friendlyName.slice(0, 64), keyType: 'restricted', policy });
         return { sid: k.sid, secret: k.secret };
       } catch (e) {
         // Twilio peut créer la clé puis refuser ses droits (« … policy/assignment for key SK… ») : la clé orpheline est supprimée.
         const orphan = orphanKeySid(e);
-        if (orphan) await client.iam.v1.apiKey(orphan).remove().catch(() => {});
+        if (orphan) await c.iam.v1.apiKey(orphan).remove().catch(() => {});
         throw e;
       }
     },
-    // DELETE https://iam.twilio.com/v1/Keys/{sid}. NON VÉRIFIÉ : suppression d'une clé d'un SOUS-compte avec les identifiants du compte
-    // principal ; repli sur DELETE /2010-04-01/Accounts/{sub}/Keys/{sid}.
+    // DELETE https://iam.twilio.com/v1/Keys/{sid} avec les identifiants du compte de la clé ; repli sur
+    // DELETE /2010-04-01/Accounts/{sub}/Keys/{sid} (identifiants du compte principal).
     deleteKey: async (accountSid, keySid) => {
-      try { await client.iam.v1.apiKey(keySid).remove(); } catch (e) {
+      try { await (await clientFor(accountSid)).iam.v1.apiKey(keySid).remove(); } catch (e) {
         if (e?.status === 404 || e?.status === 403 || e?.status === 401) await acct(accountSid).keys(keySid).remove();
         else throw e;
       }
