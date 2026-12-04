@@ -143,7 +143,10 @@ test('création : sous-compte → adresse → clone du dossier → déplacement 
   assert.deepEqual(c.createKey.policy, S.APP_KEY_POLICY);
   // Droits : voix et numéros en lecture / mise à jour, jamais d'achat de numéro ni de gestion du compte ou des clés.
   assert.ok(S.APP_KEY_POLICY.allow.includes('/twilio/voice/calls/create'));
-  assert.ok(S.APP_KEY_POLICY.allow.includes('/twilio/phone-numbers/active-numbers/update'));
+  // Écriture exacte des PDF Twilio : Voix avec barre initiale, Numéros sans (une barre en trop fait refuser la clé).
+  assert.ok(S.APP_KEY_POLICY.allow.includes('twilio/phone-numbers/active-numbers/update'));
+  assert.ok(S.APP_KEY_POLICY.allow.filter((p) => p.includes('phone-numbers')).every((p) => p.startsWith('twilio/')));
+  assert.ok(S.APP_KEY_POLICY.allow.filter((p) => p.includes('/voice/')).every((p) => p.startsWith('/twilio/voice/')));
   assert.ok(!S.APP_KEY_POLICY.allow.some((p) => /active-numbers\/(create|delete)|available-numbers|iam|accounts|regulatory/.test(p)));
   // Réponse : identifiants et secret (une fois).
   assert.equal(out.app.accountSid, 'ACsub0000000000000000000000000001');
@@ -217,6 +220,13 @@ test('échec à la création de la clé : retour en arrière (numéro rendu, sou
   assert.equal(line.connectedAppId, null);
   assert.equal(line.status, 'active');
   assert.equal(env.ConnectedApp.rows[0].status, 'closed');
+});
+
+test('clé créée sans ses droits : son SID est lu dans l’erreur Twilio pour la supprimer', () => {
+  const fake = `SK${'0a'.repeat(16)}`; // SID factice
+  assert.equal(S.orphanKeySid(new Error(`bad request when creating policy/assignment for key ${fake}`)), fake);
+  assert.equal(S.orphanKeySid(new Error('autre erreur')), null);
+  assert.equal(S.orphanKeySid(null), null);
 });
 
 test('facturation : coût opérateur + 30 %, arrondi au centime', () => {
