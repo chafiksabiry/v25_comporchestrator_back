@@ -1458,7 +1458,9 @@ class PhoneNumberController {
       // be rejected (21649) after payment. Other markets (US, etc.) are
       // Telnyx and must not be blocked by a missing Twilio bundle — that
       // used to abort checkout before Stripe/PayPal returned a URL.
-      const lineProvider = resolvePhoneProvider(req.body.lineProvider, { phoneNumber });
+      // Telnyx n'est pas en service : sans opérateur demandé, la ligne est une ligne Twilio (l'achat passe par Twilio, la Téléphonie
+      // n'envoie pas `lineProvider`). Le contrôle du crédit Telnyx ne s'applique que si Telnyx est demandé explicitement.
+      const lineProvider = resolvePhoneProvider(req.body.lineProvider || 'twilio', { phoneNumber });
       const isoCountry = phoneNumberService.guessCountryFromE164(phoneNumber);
       // Un numéro déjà dans l'inventaire Twilio a déjà son dossier : aucun contrôle de dossier avant paiement.
       const inventoryCheck = lineProvider === 'twilio' ? await phoneNumberService.findClaimableInventoryNumber(phoneNumber) : null;
@@ -2481,6 +2483,7 @@ class PhoneNumberController {
         return res.status(409).json({ error: 'Conflict', code: NUMBER_OWNED_BY_PRODUCTION, message: NUMBER_OWNED_BY_PRODUCTION_MESSAGE });
       }
       const session = startInboundTestSession(e164);
+      console.log(`🧪 Test d'appel entrant démarré sur ${e164} (société ${line.companyId}) jusqu'à ${new Date(session.expiresAt).toISOString()}`);
       res.json({ success: true, data: { phoneNumber: e164, status: session.status, startedAt: session.startedAt, expiresAt: session.expiresAt } });
     } catch (error) {
       console.error('Error in startInboundTest:', error.message);
@@ -2965,6 +2968,7 @@ class PhoneNumberController {
       // Langue des phrases système dites à l'appelant : pays de la ligne appelée (anglais sans numéro lisible).
       const language = languageForPhone(to);
       const received = to ? receiveInboundCall(to, { from, callSid }) : null;
+      if (!received) console.log(`📞 Appel entrant sur ${to || '(numéro illisible)'} depuis ${from} : aucun test en attente (état : ${JSON.stringify(to ? getInboundTest(to) : null)})`);
       if (received) {
         await PhoneNumber.updateMany(
           { phoneNumber: { $in: [to, to.replace(/^\+/, '')] } },

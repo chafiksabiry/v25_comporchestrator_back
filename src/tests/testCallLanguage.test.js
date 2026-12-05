@@ -72,7 +72,7 @@ test('ligne +44 : URL TwiML ?l=en, accueil / relance / aucune confirmation en an
   assert.equal(url.searchParams.get('l'), 'en');
   const s = says(xml);
   assert.equal(s.length, 3);
-  for (const x of s) assert.deepEqual([x.language, x.voice], ['en-US', 'Polly.Joanna']);
+  for (const x of s) assert.deepEqual([x.language, x.voice], ['en-US', 'Polly.Joanna-Generative']);
   assert.deepEqual(s.map((x) => x.text), [L.PHRASES.en.testCallGreeting, L.PHRASES.en.testCallRepeat, L.PHRASES.en.testCallNoConfirmation]);
   assert.match(xml, /<Gather numDigits="1" timeout="20" action="https:\/\/api\.test\/api\/phone-numbers\/webhooks\/twilio\/test-call-gather\?l=en" method="POST">/);
   assert.doesNotMatch(xml, /fr-FR|Polly\.Lea|Bonjour/);
@@ -83,7 +83,7 @@ test('ligne +33 : français (textes d\'origine inchangés, Polly.Lea)', async ()
   const { url, xml } = await launchAndFetchTwiml(FR);
   assert.equal(url.searchParams.get('l'), 'fr');
   const s = says(xml);
-  for (const x of s) assert.deepEqual([x.language, x.voice], ['fr-FR', 'Polly.Lea']);
+  for (const x of s) assert.deepEqual([x.language, x.voice], ['fr-FR', 'Polly.Lea-Generative']);
   assert.equal(s[0].text, 'Bonjour, ceci est un appel de test depuis la plateforme Harx. Appuyez sur la touche 1 pour confirmer que vous avez bien reçu cet appel.');
   assert.equal(s[1].text, 'Je répète : appuyez sur 1 maintenant pour confirmer.');
   assert.equal(s[2].text, 'Aucune confirmation reçue. Au revoir.');
@@ -102,7 +102,7 @@ test('paramètre l absent, inconnu ou piégé : anglais', async () => {
     await pc.handleTwilioTestCallTwiml(req({ body: { CallSid: 'CAx' }, query: l === undefined ? {} : { l } }), res);
     const s = says(res.body);
     assert.equal(s.length, 3, String(l));
-    assert.ok(s.every((x) => x.language === 'en-US' && x.voice === 'Polly.Joanna'), String(l));
+    assert.ok(s.every((x) => x.language === 'en-US' && x.voice === 'Polly.Joanna-Generative'), String(l));
     assert.match(res.body, /test-call-gather\?l=en"/);
     assert.doesNotMatch(res.body, /<Play>/);
   }
@@ -121,10 +121,10 @@ test('les 8 langues : voix Polly de la table commune, texte présent', () => {
 
 test('touche 1 / autre touche : réponse dans la langue du paramètre (en, fr, invalide -> en)', async () => {
   const run = async (query, Digits) => { const r = mkRes(); await pc.handleTwilioTestCallGather(req({ body: { CallSid: 'CA9', Digits }, query }), r); return says(r.body); };
-  assert.deepEqual(await run({ l: 'en' }, '1'), [{ language: 'en-US', voice: 'Polly.Joanna', text: L.PHRASES.en.testCallConfirmed }]);
-  assert.deepEqual(await run({ l: 'en' }, '2'), [{ language: 'en-US', voice: 'Polly.Joanna', text: L.PHRASES.en.testCallInvalid }]);
-  assert.deepEqual(await run({ l: 'fr' }, '1'), [{ language: 'fr-FR', voice: 'Polly.Lea', text: 'Merci. Confirmation reçue. Votre ligne fonctionne correctement. Au revoir.' }]);
-  assert.deepEqual(await run({ l: 'fr' }, '9'), [{ language: 'fr-FR', voice: 'Polly.Lea', text: 'Confirmation invalide. Au revoir.' }]);
+  assert.deepEqual(await run({ l: 'en' }, '1'), [{ language: 'en-US', voice: 'Polly.Joanna-Generative', text: L.PHRASES.en.testCallConfirmed }]);
+  assert.deepEqual(await run({ l: 'en' }, '2'), [{ language: 'en-US', voice: 'Polly.Joanna-Generative', text: L.PHRASES.en.testCallInvalid }]);
+  assert.deepEqual(await run({ l: 'fr' }, '1'), [{ language: 'fr-FR', voice: 'Polly.Lea-Generative', text: 'Merci. Confirmation reçue. Votre ligne fonctionne correctement. Au revoir.' }]);
+  assert.deepEqual(await run({ l: 'fr' }, '9'), [{ language: 'fr-FR', voice: 'Polly.Lea-Generative', text: 'Confirmation invalide. Au revoir.' }]);
   assert.equal((await run({ l: 'zz' }, '1'))[0].language, 'en-US');
   assert.equal((await run({}, '1'))[0].language, 'en-US');
 });

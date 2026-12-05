@@ -53,14 +53,14 @@ const callback = async ({ ticket } = {}) => {
 const said = (xml) => { const m = String(xml).match(/<Say language="([^"]+)" voice="([^"]+)">([^<]*)<\/Say><Hangup\/>/); return m ? { language: m[1], voice: m[2], text: m[3] } : null; };
 
 test('preuve invalide : aucune ligne établie -> anglais', async () => {
-  assert.deepEqual(said(await callback({ ticket: 'bad.sig' })), { language: 'en-US', voice: 'Polly.Joanna', text: 'Callback not authorized.' });
+  assert.deepEqual(said(await callback({ ticket: 'bad.sig' })), { language: 'en-US', voice: 'Polly.Joanna-Generative', text: 'Callback not authorized.' });
 });
 
 test('numéro impossible à rappeler : +33 français exact, +44 anglais', async () => {
   vm.from = '+33899123456'; // numéro surtaxé
-  assert.deepEqual(said(await callback()), { language: 'fr-FR', voice: 'Polly.Lea', text: 'Impossible de rappeler ce numéro.' });
+  assert.deepEqual(said(await callback()), { language: 'fr-FR', voice: 'Polly.Lea-Generative', text: 'Impossible de rappeler ce numéro.' });
   vm.phoneNumber = '+442046522552';
-  assert.deepEqual(said(await callback()), { language: 'en-US', voice: 'Polly.Joanna', text: 'This number cannot be called back.' });
+  assert.deepEqual(said(await callback()), { language: 'en-US', voice: 'Polly.Joanna-Generative', text: 'This number cannot be called back.' });
 });
 
 test('ligne introuvable : langue du numéro de la ligne du message (+44 anglais)', async () => {
@@ -70,15 +70,15 @@ test('ligne introuvable : langue du numéro de la ligne du message (+44 anglais)
 
 test('solde de minutes insuffisant (national) : +33 français exact (message historique), +44 anglais', async () => {
   minutes = 0;
-  assert.deepEqual(said(await callback()), { language: 'fr-FR', voice: 'Polly.Lea', text: 'Solde de minutes insuffisant.' });
+  assert.deepEqual(said(await callback()), { language: 'fr-FR', voice: 'Polly.Lea-Generative', text: 'Solde de minutes insuffisant.' });
   vm.phoneNumber = '+442046522552'; vm.from = '+447700900123';
-  assert.deepEqual(said(await callback()), { language: 'en-US', voice: 'Polly.Joanna', text: 'Insufficient minutes balance.' });
+  assert.deepEqual(said(await callback()), { language: 'en-US', voice: 'Polly.Joanna-Generative', text: 'Insufficient minutes balance.' });
 });
 
 test('erreur inattendue après lecture de la ligne : langue de la ligne', async () => {
   vm.phoneNumber = '+442046522552'; vm.from = '+447700900123';
   MinutesCompany.findOne = () => { throw new Error('db down'); };
-  assert.deepEqual(said(await callback()), { language: 'en-US', voice: 'Polly.Joanna', text: 'An error occurred.' });
+  assert.deepEqual(said(await callback()), { language: 'en-US', voice: 'Polly.Joanna-Generative', text: 'An error occurred.' });
   vm.phoneNumber = '+33188732537'; vm.from = '+33612345678';
   assert.equal(said(await callback()).text, 'Une erreur est survenue.');
 });

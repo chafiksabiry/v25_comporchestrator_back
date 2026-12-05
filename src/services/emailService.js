@@ -15,7 +15,7 @@ import nodemailer from 'nodemailer';
  * SMTP_PASS, SMTP_FROM_EMAIL, SMTP_FROM_NAME), avec les mêmes réglages (port 587 par défaut, expéditeur = SMTP_FROM_EMAIL
  * ou SMTP_USER).
  */
-export const TEMPLATES = ['callback_confirmation', 'appointment_confirmation', 'free'];
+export const TEMPLATES = ['callback_confirmation', 'appointment_confirmation', 'appointment_cancellation', 'free'];
 export const MAX_RECIPIENTS = 5;
 /** Copie (Cc) : utile surtout pour « Répondre à tous ». */
 export const MAX_CC = 10;
