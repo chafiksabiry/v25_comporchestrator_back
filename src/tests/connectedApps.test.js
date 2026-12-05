@@ -1,8 +1,9 @@
-// Run: NODE_ENV=test JWT_SECRET=x MONGODB_URI=mongodb://127.0.0.1:1/x node --test src/tests/connectedApps.test.js
-// Applications connectées (décision du fondateur du 04/12/2026) : création (sous-compte → adresse → clone du dossier → déplacement du
-// numéro → clé restreinte), secret jamais enregistré, nouveau secret, plafond (suspension / reprise), facturation coût + 30 % (arrondi
-// au centime), ligne de facture mensuelle idempotente, suppression (numéro rendu au compte principal), garde titulaire, numéro Telnyx
-// refusé, numéro sorti des lignes HARX. Base, Twilio et Stripe SIMULÉS (aucun réseau).
+// Run: NODE_ENV=test JWT_SECRET=x MONGODB_URI=mongodb://127.0.0.1:1/x node --test --test-force-exit src/tests/connectedApps.test.js
+// Applications connectées (décision du fondateur du 05/12/2026, maquette maquette-dojoo/solde.html) : création (sous-compte → clone du
+// dossier → déplacement du numéro → Auth Token du sous-compte rendu une fois, jamais enregistré), « Nouveau token » (rotation), ajout
+// d'un numéro, passage périodique (débit idempotent du solde de minutes HARX, dette, pause, reprise, suspension manuelle jamais levée,
+// alerte à 30 minutes une fois, garde des numéros), suppression multi-numéros, garde titulaire, numéro Telnyx refusé.
+// Base, Twilio, solde et e-mails SIMULÉS (aucun réseau).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
@@ -20,7 +21,8 @@ const { listLinesFor } = await import('../services/phoneNumberList.js');
 const C1 = '64b0000000000000000000c1';
 const C2 = '64b0000000000000000000c2';
 const MAIN = 'AC00000000000000000000000000000main';
-const SECRET = 'secret-fictif-ne-doit-jamais-etre-enregistre';
+const SUB = 'ACsub0000000000000000000000000001';
+const TOKEN = 'token-fictif-ne-doit-jamais-etre-enregistre';
 
 // ---------- base simulée ----------
 const get = (doc, k) => k.split('.').reduce((o, p) => (o == null ? o : o[p]), doc);
@@ -53,7 +55,7 @@ function collection(name, { asDocs = false } = {}) {
   };
   return {
     rows,
-    create: async (doc) => { const row = wrap({ _id: new mongoose.Types.ObjectId(), createdAt: new Date('2026-12-04T10:00:00Z'), staleKeySids: [], ...doc }); if (name === 'periods' && rows.some((r) => same(r.appId, row.appId) && r.month === row.month)) { const e = new Error('dup'); e.code = 11000; throw e; } rows.push(row); return row; },
+    create: async (doc) => { const row = wrap({ _id: new mongoose.Types.ObjectId(), createdAt: new Date('2026-12-04T10:00:00Z'), staleKeySids: [], ...doc }); rows.push(row); return row; },
     find: (f) => chain(() => rows.filter((r) => match(r, f)).map(wrap)),
     findOne: (f) => chain(() => { const r = rows.find((x) => match(x, f)); return r ? wrap(r) : null; }),
     findOneAndUpdate: (f, u) => chain(() => { const r = rows.find((x) => match(x, f)); if (!r) return null; applyUpdate(r, u); return wrap(r); }),
@@ -63,131 +65,157 @@ function collection(name, { asDocs = false } = {}) {
 }
 
 // ---------- Twilio simulé : chaque appel est noté dans l'ordre ----------
-function fakeTwilio({ failOn = null, usage = {} } = {}) {
+function fakeTwilio({ failOn = null } = {}) {
   const calls = [];
-  let keyN = 0;
+  let tokenN = 1;
+  let addrN = 0;
+  const subCalls = [];      // appels du sous-compte (Calls API)
+  const subNumbers = [];    // numéros présents dans le sous-compte
   const note = (op, args) => { calls.push({ op, ...args }); if (failOn === op) { const e = new Error(`échec simulé ${op}`); e.code = 20001; throw e; } };
-  const usageRows = (period) => {
-    const u = usage[period] || {};
-    return [
-      { category: 'calls', usage: String((u.out || 0) + (u.in || 0)), price: u.cost ?? '0', priceUnit: u.currency || 'eur' },
-      { category: 'calls-outbound', usage: String(u.out || 0), price: '0', priceUnit: u.currency || 'eur' },
-      { category: 'calls-inbound', usage: String(u.in || 0), price: '0', priceUnit: u.currency || 'eur' },
-      { category: 'phonenumbers', usage: '1', price: '1.15', priceUnit: u.currency || 'eur' },
-    ];
-  };
   return {
     calls,
-    usage,
+    subCalls,
+    subNumbers,
     ops: {
       mainAccountSid: MAIN,
-      createSubaccount: async (friendlyName) => { note('createSubaccount', { friendlyName }); return { sid: 'ACsub0000000000000000000000000001' }; },
+      createSubaccount: async (friendlyName) => { note('createSubaccount', { friendlyName }); return { sid: SUB }; },
       setAccountStatus: async (accountSid, status) => { note('setAccountStatus', { accountSid, status }); },
+      fetchAuthToken: async (accountSid) => { note('fetchAuthToken', { accountSid }); return `${TOKEN}-${tokenN}`; },
+      rotateAuthToken: async (accountSid, currentToken) => { note('rotateAuthToken', { accountSid, usedCurrent: currentToken === `${TOKEN}-${tokenN}` }); tokenN += 1; },
       fetchNumber: async (accountSid, pnSid) => { note('fetchNumber', { accountSid, pnSid }); return { sid: pnSid, addressSid: 'ADmain', bundleSid: 'BUmain', voiceUrl: 'https://recette.example/api/phone-numbers/webhooks/twilio/inbound-call', voiceMethod: 'POST', smsUrl: '' }; },
       fetchAddress: async (accountSid, sid) => { note('fetchAddress', { accountSid, sid }); return { customerName: 'Entreprise Fictive', street: '1 rue Exemple', city: 'Paris', region: 'IDF', postalCode: '75001', isoCountry: 'FR' }; },
       createAddress: async (accountSid, fields) => { note('createAddress', { accountSid, fields }); return { sid: 'ADsub' }; },
-      listAddresses: async (accountSid) => { note('listAddresses', { accountSid }); return [{ sid: 'ADclone' }]; },
-      cloneBundle: async (bundleSid, targetAccountSid) => { note('cloneBundle', { bundleSid, targetAccountSid }); return { sid: 'BUsub', status: 'twilio-approved' }; },
-      moveNumber: async (args) => { note('moveNumber', args); },
+      listAddresses: async (accountSid) => { note('listAddresses', { accountSid }); return Array.from({ length: addrN }, (_, i) => ({ sid: `ADclone${i + 1}` })); },
+      cloneBundle: async (bundleSid, targetAccountSid) => { note('cloneBundle', { bundleSid, targetAccountSid }); addrN += 1; return { sid: `BUsub${addrN}`, status: 'twilio-approved' }; },
+      moveNumber: async (args) => {
+        note('moveNumber', args);
+        if (args.toAccountSid === SUB) subNumbers.push({ sid: args.pnSid, phoneNumber: `num-${args.pnSid}` });
+        else { const i = subNumbers.findIndex((n) => n.sid === args.pnSid); if (i >= 0) subNumbers.splice(i, 1); }
+      },
       updateNumber: async (accountSid, pnSid, fields) => { note('updateNumber', { accountSid, pnSid, fields }); },
-      createKey: async (accountSid, friendlyName, policy) => { note('createKey', { accountSid, friendlyName, policy }); keyN += 1; return { sid: `SKkey${keyN}`, secret: `${SECRET}-${keyN}` }; },
+      listNumbers: async (accountSid) => { note('listNumbers', { accountSid }); return subNumbers.map((n) => ({ ...n })); },
+      releaseNumber: async (accountSid, pnSid) => { note('releaseNumber', { accountSid, pnSid }); const i = subNumbers.findIndex((n) => n.sid === pnSid); if (i >= 0) subNumbers.splice(i, 1); },
+      listCalls: async (accountSid, { endTimeAfter }) => { note('listCalls', { accountSid, endTimeAfter }); return subCalls.filter((c) => new Date(c.endTime) >= endTimeAfter).map((c) => ({ status: 'completed', ...c })); },
       deleteKey: async (accountSid, keySid) => { note('deleteKey', { accountSid, keySid }); },
-      usage: async (accountSid, period) => { note('usage', { accountSid, period }); return usageRows(period); },
     },
   };
 }
 
-function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-04T10:00:00Z'), stripe, rate = 1 } = {}) {
+// ---------- solde de minutes simulé (même règle que debitMinutesClamped : jamais sous 0, idempotent par clé) ----------
+function fakeWallet(minutes = 100) {
+  const w = { minutes, reserved: 0, charged: new Set(), debits: [] };
+  w.api = {
+    available: async () => Math.max(0, w.minutes - w.reserved),
+    debit: async ({ keys, cost, seconds }) => {
+      if (keys.some((k) => w.charged.has(k))) return null;
+      const debit = Math.min(Math.max(0, cost), Math.max(0, w.minutes));
+      w.minutes -= debit;
+      keys.forEach((k) => w.charged.add(k));
+      w.debits.push({ keys, cost, debit, seconds });
+      return { wallet: {}, debit, waived: cost - debit };
+    },
+  };
+  return w;
+}
+
+function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:00Z'), minutes = 100 } = {}) {
   const ConnectedApp = collection('apps', { asDocs: true });
-  const AppBillingPeriod = collection('periods');
   const PhoneNumber = collection('lines');
   const L1 = new mongoose.Types.ObjectId();
+  const L2 = new mongoose.Types.ObjectId();
   const LT = new mongoose.Types.ObjectId();
   for (const l of lines || [
     { _id: L1, companyId: new mongoose.Types.ObjectId(C1), phoneNumber: '+33188000001', provider: 'twilio', twilioId: 'PN0001', status: 'active', connectedAppId: null },
+    { _id: L2, companyId: new mongoose.Types.ObjectId(C1), phoneNumber: '+33188000004', provider: 'twilio', twilioId: 'PN0004', status: 'active', connectedAppId: null },
     { _id: LT, companyId: new mongoose.Types.ObjectId(C1), phoneNumber: '+33188000002', provider: 'telnyx', telnyxId: 'tx1', status: 'active', connectedAppId: null },
   ]) PhoneNumber.rows.push(l);
-  const invoiceItems = [];
-  const stripeFake = stripe || {
-    customerCurrency: async () => 'eur',
-    createInvoiceItem: async (p) => { invoiceItems.push(p); return { id: `ii_${invoiceItems.length}` }; },
-  };
   let clock = now;
   const logs = [];
   const log = { log: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) };
+  const wallet = fakeWallet(minutes);
+  const mails = [];
   const service = S.createConnectedAppsService({
     twilio: async () => twilio.ops,
-    models: async () => ({ ConnectedApp, AppBillingPeriod, PhoneNumber }),
+    models: async () => ({ ConnectedApp, PhoneNumber }),
     companyName: async () => 'NIPUX EXPERTS',
-    billingTarget: async () => ({ customerId: 'cus_fictif', subscriptionId: 'sub_fictif' }),
-    stripe: async () => stripeFake,
+    wallet: wallet.api,
+    ownerEmail: async () => 'titulaire@example.test',
+    sendEmail: async (m) => { mails.push(m); return true; },
+    concurrency: 2,
     now: () => clock,
-    usdEurRate: () => rate,
     log,
   });
-  return { service, twilio, ConnectedApp, AppBillingPeriod, PhoneNumber, L1, LT, invoiceItems, logs, setNow: (d) => { clock = d; } };
+  return { service, twilio, ConnectedApp, PhoneNumber, L1, L2, LT, logs, wallet, mails, setNow: (d) => { clock = d; } };
 }
+const at = (iso) => new Date(iso);
+const createDojoo = (env) => env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
 
-// ---------- tests ----------
-test('création : sous-compte → clone du dossier → adresse du clone → déplacement du numéro → clé restreinte, dans cet ordre', async () => {
+// ---------- création ----------
+test('création : sous-compte → clone du dossier → adresse du clone → déplacement → Auth Token du sous-compte ; aucune clé', async () => {
   const env = setup();
-  const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
-  const ops = env.twilio.calls.map((c) => c.op).filter((op) => ['createSubaccount', 'createAddress', 'cloneBundle', 'listAddresses', 'moveNumber', 'createKey'].includes(op));
-  // Avec dossier réglementaire : AUCUNE adresse recréée (Twilio la refuse : « not contained in bundle »), celle du clone est utilisée.
-  assert.deepEqual(ops, ['createSubaccount', 'cloneBundle', 'listAddresses', 'moveNumber', 'createKey']);
+  const out = await createDojoo(env);
+  const ops = env.twilio.calls.map((c) => c.op).filter((op) => ['createSubaccount', 'createAddress', 'cloneBundle', 'listAddresses', 'moveNumber', 'fetchAuthToken', 'createKey'].includes(op));
+  assert.deepEqual(ops, ['createSubaccount', 'cloneBundle', 'listAddresses', 'moveNumber', 'fetchAuthToken']);
   const c = Object.fromEntries(env.twilio.calls.map((x) => [x.op, x]));
   assert.equal(c.createSubaccount.friendlyName, 'NIPUX EXPERTS – Dojoo');
-  assert.equal(c.listAddresses.accountSid, 'ACsub0000000000000000000000000001');
-  assert.deepEqual([c.cloneBundle.bundleSid, c.cloneBundle.targetAccountSid], ['BUmain', 'ACsub0000000000000000000000000001']);
-  assert.deepEqual(c.moveNumber, { op: 'moveNumber', fromAccountSid: MAIN, pnSid: 'PN0001', toAccountSid: 'ACsub0000000000000000000000000001', addressSid: 'ADclone', bundleSid: 'BUsub' });
-  assert.equal(c.createKey.accountSid, 'ACsub0000000000000000000000000001');
-  assert.deepEqual(c.createKey.policy, S.APP_KEY_POLICY);
-  // Droits : voix et numéros en lecture / mise à jour, jamais d'achat de numéro ni de gestion du compte ou des clés.
-  assert.ok(S.APP_KEY_POLICY.allow.includes('/twilio/voice/calls/create'));
-  // Liste exacte, testée droit par droit contre l'API Twilio le 05/12/2026 (calls-recordings refusés ; barre initiale partout).
-  assert.deepEqual([...S.APP_KEY_POLICY.allow], ['/twilio/voice/calls/create', '/twilio/voice/calls/read', '/twilio/voice/calls/list',
-    '/twilio/voice/calls/update', '/twilio/voice/recordings/list', '/twilio/voice/recordings/read', '/twilio/phone-numbers/active-numbers/list',
-    '/twilio/phone-numbers/active-numbers/read', '/twilio/phone-numbers/active-numbers/update']);
-  assert.ok(!S.APP_KEY_POLICY.allow.some((p) => p.includes('calls-recordings')));
-  assert.ok(!S.APP_KEY_POLICY.allow.some((p) => /active-numbers\/(create|delete)|available-numbers|iam|accounts|regulatory/.test(p)));
-  // Réponse : identifiants et secret (une fois).
-  assert.equal(out.app.accountSid, 'ACsub0000000000000000000000000001');
-  assert.equal(out.app.apiKeySid, 'SKkey1');
-  assert.equal(out.apiKeySecret, `${SECRET}-1`);
+  assert.deepEqual(c.moveNumber, { op: 'moveNumber', fromAccountSid: MAIN, pnSid: 'PN0001', toAccountSid: SUB, addressSid: 'ADclone1', bundleSid: 'BUsub1' });
+  assert.equal(c.fetchAuthToken.accountSid, SUB);
+  // Réglages voix HARX retirés du numéro déplacé.
+  assert.equal(c.updateNumber.accountSid, SUB);
+  assert.equal(c.updateNumber.fields.voiceUrl, '');
+  // Réponse : token une fois ; vue conforme au contrat.
+  assert.equal(out.authToken, `${TOKEN}-1`);
+  assert.deepEqual(Object.keys(out.app).sort(), ['accountSid', 'createdAt', 'id', 'name', 'numbers', 'owedMinutes', 'phoneNumber', 'status', 'suspendedReason', 'usage'].sort());
+  assert.equal(out.app.accountSid, SUB);
   assert.equal(out.app.status, 'active');
-  assert.equal(out.app.monthlyCapCents, null);
+  assert.equal(out.app.suspendedReason, null);
+  assert.deepEqual(out.app.numbers, [{ phoneNumberId: String(env.L1), phoneNumber: '+33188000001', sms: false }]);
+  assert.equal(out.app.phoneNumber, '+33188000001');
+  assert.equal(out.app.owedMinutes, 0);
+  assert.deepEqual(out.app.usage, { month: '2026-12', minutes: 0, calls: 0 });
+  // Rétablissement par numéro enregistré ; point de départ du décompte = création.
+  const row = env.ConnectedApp.rows[0];
+  assert.equal(row.numbers[0].twilioNumberSid, 'PN0001');
+  assert.equal(row.numbers[0].mainBundleSid, 'BUmain');
+  assert.match(row.numbers[0].harxVoiceSnapshot.voiceUrl, /inbound-call/);
+  assert.equal(row.numbers[0].pending, false);
+  assert.equal(row.apiKeySid ?? null, null);
+  assert.deepEqual(row.usageCursor, at('2026-12-05T10:00:00Z'));
   // Le numéro sort des lignes HARX (marqué, statut mis de côté), sans être supprimé.
   const line = env.PhoneNumber.rows.find((l) => same(l._id, env.L1));
   assert.ok(same(line.connectedAppId, out.app.id));
   assert.equal(line.status, 'connected_app');
   assert.equal(line.connectedAppPreviousStatus, 'active');
-  // Réglages voix HARX retirés du numéro déplacé (l'application branche son propre webhook).
-  assert.equal(c.updateNumber.accountSid, 'ACsub0000000000000000000000000001');
-  assert.equal(c.updateNumber.fields.voiceUrl, '');
 });
 
-test('le secret de la clé n\'est jamais enregistré (création et nouveau secret)', async () => {
+test('le token n\'est jamais enregistré ni journalisé (création, nouveau token, liste)', async () => {
   const env = setup();
-  const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
+  const out = await createDojoo(env);
   const rot = await env.service.rotateSecret(C1, out.app.id);
-  const stored = JSON.stringify([env.ConnectedApp.rows, env.PhoneNumber.rows, env.AppBillingPeriod.rows]);
-  assert.ok(!stored.includes(SECRET), 'aucun secret en base');
-  assert.ok(!JSON.stringify(env.logs).includes(SECRET), 'aucun secret dans les journaux');
-  assert.ok(!('apiKeySecret' in rot.app) && !('apiKeySecret' in out.app));
-  // Vue de liste : jamais de secret.
-  const listed = await env.service.list(C1);
-  assert.ok(!JSON.stringify(listed).includes(SECRET));
+  assert.equal(rot.authToken, `${TOKEN}-2`);
+  assert.ok(!JSON.stringify([env.ConnectedApp.rows, env.PhoneNumber.rows]).includes(TOKEN), 'aucun token en base');
+  assert.ok(!JSON.stringify(env.logs).includes(TOKEN), 'aucun token dans les journaux');
+  assert.ok(!JSON.stringify(await env.service.list(C1)).includes(TOKEN));
+  assert.ok(!('authToken' in out.app) && !('authToken' in rot.app));
 });
 
-test('nouveau secret : nouvelle clé créée PUIS ancienne supprimée ; nouveau secret rendu une fois', async () => {
+test('nouveau token : rotation au nom du sous-compte avec le token en cours, puis relecture ; ancienne clé supprimée', async () => {
   const env = setup();
-  const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
+  const out = await createDojoo(env);
+  // Application d'avant le 05/12/2026 : clé restreinte encore enregistrée (et une clé à reprendre).
+  Object.assign(env.ConnectedApp.rows[0], { apiKeySid: 'SKold', staleKeySids: ['SKstale'] });
   env.twilio.calls.length = 0;
   const rot = await env.service.rotateSecret(C1, out.app.id);
-  assert.deepEqual(env.twilio.calls.map((c) => c.op), ['createKey', 'deleteKey']);
-  assert.equal(env.twilio.calls[1].keySid, 'SKkey1');
-  assert.equal(rot.app.apiKeySid, 'SKkey2');
-  assert.equal(rot.apiKeySecret, `${SECRET}-2`);
+  assert.deepEqual(env.twilio.calls.map((c) => c.op), ['fetchAuthToken', 'rotateAuthToken', 'fetchAuthToken', 'deleteKey', 'deleteKey']);
+  assert.equal(env.twilio.calls[1].accountSid, SUB);
+  assert.equal(env.twilio.calls[1].usedCurrent, true);
+  assert.deepEqual(env.twilio.calls.filter((c) => c.op === 'deleteKey').map((c) => c.keySid), ['SKold', 'SKstale']);
+  assert.equal(rot.authToken, `${TOKEN}-2`);
+  assert.equal(env.ConnectedApp.rows[0].apiKeySid, null);
+  assert.deepEqual(env.ConnectedApp.rows[0].staleKeySids, []);
+  // Échec de la rotation : 502, l'ancien token reste valable.
+  env.twilio.ops.rotateAuthToken = async () => { throw new Error('refus'); };
+  await assert.rejects(env.service.rotateSecret(C1, out.app.id), (e) => e.code === 'APP_TOKEN_ROTATE_FAILED' && e.status === 502);
   // Autre entreprise : introuvable.
   await assert.rejects(env.service.rotateSecret(C2, out.app.id), (e) => e.code === 'APP_NOT_FOUND' && e.status === 404);
 });
@@ -207,16 +235,16 @@ test('numéro Telnyx refusé : 409 NUMBER_PROVIDER_NOT_SUPPORTED, aucun appel Tw
 test('un numéro d\'une autre entreprise, ou déjà attribué, est refusé', async () => {
   const env = setup();
   await assert.rejects(env.service.create({ companyId: C2, name: 'Dojoo', phoneNumberId: String(env.L1) }), (e) => e.code === 'NUMBER_NOT_FOUND');
-  await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
+  await createDojoo(env);
   await assert.rejects(env.service.create({ companyId: C1, name: 'Autre', phoneNumberId: String(env.L1) }), (e) => e.code === 'NUMBER_ALREADY_CONNECTED' && e.status === 409);
 });
 
-test('échec à la création de la clé : retour en arrière (numéro rendu, sous-compte fermé, ligne HARX rétablie)', async () => {
-  const env = setup({ twilio: fakeTwilio({ failOn: 'createKey' }) });
-  await assert.rejects(env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) }), (e) => e.code === 'APP_CREATE_FAILED' && e.status === 502);
+test('échec à la lecture du token : retour en arrière (numéro rendu, sous-compte fermé, ligne HARX rétablie)', async () => {
+  const env = setup({ twilio: fakeTwilio({ failOn: 'fetchAuthToken' }) });
+  await assert.rejects(createDojoo(env), (e) => e.code === 'APP_CREATE_FAILED' && e.status === 502);
   const moves = env.twilio.calls.filter((c) => c.op === 'moveNumber');
   assert.equal(moves.length, 2);
-  assert.deepEqual([moves[1].fromAccountSid, moves[1].toAccountSid, moves[1].addressSid, moves[1].bundleSid], ['ACsub0000000000000000000000000001', MAIN, 'ADmain', 'BUmain']);
+  assert.deepEqual([moves[1].fromAccountSid, moves[1].toAccountSid, moves[1].addressSid, moves[1].bundleSid], [SUB, MAIN, 'ADmain', 'BUmain']);
   assert.ok(env.twilio.calls.some((c) => c.op === 'setAccountStatus' && c.status === 'closed'));
   const line = env.PhoneNumber.rows.find((l) => same(l._id, env.L1));
   assert.equal(line.connectedAppId, null);
@@ -224,174 +252,261 @@ test('échec à la création de la clé : retour en arrière (numéro rendu, sou
   assert.equal(env.ConnectedApp.rows[0].status, 'closed');
 });
 
-test('clé créée sans ses droits : son SID est lu dans l’erreur Twilio pour la supprimer', () => {
-  const fake = `SK${'0a'.repeat(16)}`; // SID factice
-  assert.equal(S.orphanKeySid(new Error(`bad request when creating policy/assignment for key ${fake}`)), fake);
-  assert.equal(S.orphanKeySid(new Error('autre erreur')), null);
-  assert.equal(S.orphanKeySid(null), null);
+test('création sans dossier réglementaire (numéro US) : adresse du numéro recréée dans le sous-compte, aucun clone', async () => {
+  const tw = fakeTwilio();
+  const fetchNumber = tw.ops.fetchNumber;
+  tw.ops.fetchNumber = async (...a) => ({ ...(await fetchNumber(...a)), bundleSid: null });
+  const env = setup({ twilio: tw });
+  await createDojoo(env);
+  const ops = env.twilio.calls.map((c) => c.op).filter((op) => ['createAddress', 'cloneBundle', 'listAddresses', 'moveNumber'].includes(op));
+  assert.deepEqual(ops, ['createAddress', 'moveNumber']);
+  const move = env.twilio.calls.find((c) => c.op === 'moveNumber');
+  assert.deepEqual([move.addressSid, move.bundleSid ?? null], ['ADsub', null]);
 });
 
-test('facturation : coût opérateur + 30 %, arrondi au centime', () => {
-  assert.equal(S.billedCentsFromCostMicros(S.toMicros('14.1538')), 1840); // 14,1538 × 1,3 = 18,39994 → 18,40
-  assert.equal(S.billedCentsFromCostMicros(S.toMicros('10')), 1300);
-  assert.equal(S.billedCentsFromCostMicros(S.toMicros('0.0115')), 1); // 0,01495 → 0,01
-  assert.equal(S.billedCentsFromCostMicros(S.toMicros('0.05')), 7); // 0,065 → 0,07 (demi-centime vers le haut)
-  assert.equal(S.billedCentsFromCostMicros(S.toMicros('-2.5')), 325); // prix rendu négatif par l'API : valeur absolue
-  assert.equal(S.billedCentsFromCostMicros(0), 0);
-  const s = S.summarizeUsage([
-    { category: 'calls', usage: '470', price: '14.1538', priceUnit: 'USD' },
-    { category: 'calls-outbound', usage: '342', price: '11', priceUnit: 'USD' },
-    { category: 'calls-inbound', usage: '128', price: '3.15', priceUnit: 'USD' },
-    { category: 'phonenumbers', usage: '1', price: '1.15', priceUnit: 'USD' },
-    { category: 'sms', usage: '3', price: '0.2', priceUnit: 'USD' },
-  ], { rate: S.DEFAULT_USD_EUR_RATE });
-  // Seul le total des appels est facturé ; le numéro (déjà facturé 14,99 €) n'est pas refacturé.
-  // Facturé en euros au taux des minutes (1 $ = 1 €) : 14,1538 $ → 14,1538 € ; × 1,3 = 18,39994 € → 1840 centimes d'euro.
-  assert.deepEqual(s, {
-    outboundMinutes: 342, inboundMinutes: 128, costMicros: 14153800, numbersCostMicros: 1150000, currency: 'usd',
-    usdEurRate: 1, costEurMicros: 14153800, billedCents: 1840, billedCurrency: 'eur',
-  });
-  // Coût déjà en euros : aucune conversion ; autre devise : non facturable (null) ; aucune consommation : 0 €.
-  assert.equal(S.summarizeUsage([{ category: 'calls', usage: '1', price: '10', priceUnit: 'EUR' }]).billedCents, 1300);
-  assert.equal(S.summarizeUsage([{ category: 'calls', usage: '1', price: '10', priceUnit: 'GBP' }]).billedCents, null);
-  assert.equal(S.summarizeUsage([{ category: 'calls', usage: '0', price: '0', priceUnit: 'GBP' }]).billedCents, 0);
-  // Taux des minutes HARX : même chiffre en $ et en € (30 min = 5 € = 5 $).
-  assert.equal(S.DEFAULT_USD_EUR_RATE, 1);
-  assert.equal(S.costMicrosInEur(10_000_000, 'usd', S.DEFAULT_USD_EUR_RATE), 10_000_000);
-  // Un autre taux injecté est appliqué tel quel (aucun taux caché).
-  assert.equal(S.summarizeUsage([{ category: 'calls', usage: '1', price: '10', priceUnit: 'USD' }], { rate: 0.5 }).billedCents, 650);
-  assert.equal(S.invoiceDescription('Dojoo', '2026-11'), 'Application Dojoo — consommation novembre 2026 (coût opérateur + 30 %)');
-  assert.equal(S.previousMonthKey(new Date('2026-01-01T00:30:00Z')), '2025-12');
+test('création : dossier cloné sans adresse dans le sous-compte → échec explicite, retour en arrière', async () => {
+  const tw = fakeTwilio();
+  tw.ops.listAddresses = async () => [];
+  const env = setup({ twilio: tw });
+  await assert.rejects(createDojoo(env));
+  assert.ok(!env.twilio.calls.some((c) => c.op === 'moveNumber'));
+  assert.ok(env.twilio.calls.some((c) => c.op === 'setAccountStatus' && c.status === 'closed'));
 });
 
-test('plafond : suspension du sous-compte au-delà, reprise refusée tant qu\'il est atteint, relèvement = reprise', async () => {
-  const env = setup({ twilio: fakeTwilio({ usage: { this: { out: 300, in: 100, cost: '80' } } }) }); // 80 × 1,3 = 104,00
-  const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
-  // Sans plafond : jamais suspendue.
-  assert.deepEqual(await env.service.checkCaps(), { checked: 1, suspended: 0, resumed: 0, failed: 0 });
-  await env.service.setCap(C1, out.app.id, 20000); // 200 €
-  assert.equal(env.ConnectedApp.rows[0].status, 'active');
-  env.ConnectedApp.rows[0].monthlyCapCents = 10000; // 100 € : 104 € ≥ 100 €
-  env.twilio.calls.length = 0;
-  const r = await env.service.checkCaps();
-  assert.equal(r.suspended, 1);
-  assert.deepEqual(env.twilio.calls.filter((c) => c.op === 'setAccountStatus').map((c) => [c.accountSid, c.status]), [['ACsub0000000000000000000000000001', 'suspended']]);
-  assert.equal(env.ConnectedApp.rows[0].status, 'suspended');
-  assert.equal(env.ConnectedApp.rows[0].suspendedReason, 'cap');
-  // « Reprendre » alors que le plafond est atteint : refusé, rien ne change.
-  await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_CAP_REACHED' && e.status === 409);
-  assert.equal(env.ConnectedApp.rows[0].status, 'suspended');
-  // Plafond relevé au-dessus de la consommation : reprise immédiate du sous-compte.
-  const raised = await env.service.setCap(C1, out.app.id, 15000);
-  assert.equal(raised.app.status, 'active');
-  assert.equal(raised.app.suspendedReason, null);
-  assert.ok(env.twilio.calls.some((c) => c.op === 'setAccountStatus' && c.status === 'active'));
-  // Plafond invalide refusé.
-  await assert.rejects(env.service.setCap(C1, out.app.id, -1), (e) => e.code === 'APP_CAP_INVALID');
-  await assert.rejects(env.service.setCap(C1, out.app.id, 12.5), (e) => e.code === 'APP_CAP_INVALID');
+test('création : numéro avec dossier mais sans adresse (mobile UK) → dossier cloné transmis seul, aucune adresse cherchée', async () => {
+  const tw = fakeTwilio();
+  const fetchNumber = tw.ops.fetchNumber;
+  tw.ops.fetchNumber = async (...a) => ({ ...(await fetchNumber(...a)), addressSid: null });
+  tw.ops.listAddresses = async () => { throw new Error('ne doit pas être appelé'); };
+  const env = setup({ twilio: tw });
+  await createDojoo(env);
+  const move = env.twilio.calls.find((c) => c.op === 'moveNumber');
+  assert.deepEqual([move.addressSid ?? null, move.bundleSid], [null, 'BUsub1']);
+  assert.ok(!env.twilio.calls.some((c) => c.op === 'createAddress'));
 });
 
-test('suspension manuelle : jamais levée par la vérification du plafond ; « Reprendre » la lève', async () => {
-  const env = setup({ twilio: fakeTwilio({ usage: { this: { out: 1, in: 1, cost: '0.10' } } }) });
-  const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
-  await env.service.suspend(C1, out.app.id);
-  assert.equal(env.ConnectedApp.rows[0].suspendedReason, 'manual');
-  await env.service.checkCaps();
-  assert.equal(env.ConnectedApp.rows[0].status, 'suspended');
-  const resumed = await env.service.resume(C1, out.app.id);
-  assert.equal(resumed.app.status, 'active');
-});
-
-test('facturation mensuelle : une ligne Stripe par application et par mois, idempotente ; facturée en euros au taux des minutes (1 $ = 1 €)', async () => {
-  const env = setup({ twilio: fakeTwilio({ usage: { last: { out: 342, in: 128, cost: '14.1538', currency: 'eur' } } }) });
-  const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
-  env.setNow(new Date('2027-01-01T01:00:00Z')); // décembre facturé au changement de mois (application créée le 04/12/2026)
-  const r1 = await env.service.billPreviousMonth();
-  const r2 = await env.service.billPreviousMonth();
-  assert.equal(r1.invoiced, 1);
-  assert.equal(r2.invoiced, 0);
-  assert.equal(r2.skipped, 1);
-  assert.equal(env.invoiceItems.length, 1);
-  const item = env.invoiceItems[0];
-  assert.deepEqual(
-    { customerId: item.customerId, subscriptionId: item.subscriptionId, amountCents: item.amountCents, currency: item.currency, description: item.description, idempotencyKey: item.idempotencyKey },
-    { customerId: 'cus_fictif', subscriptionId: 'sub_fictif', amountCents: 1840, currency: 'eur', description: 'Application Dojoo — consommation décembre 2026 (coût opérateur + 30 %)', idempotencyKey: `connected-app-${out.app.id}-2026-12` },
-  );
-  assert.equal(env.AppBillingPeriod.rows.length, 1);
-  assert.equal(env.AppBillingPeriod.rows[0].status, 'invoiced');
-  assert.equal(env.AppBillingPeriod.rows[0].month, '2026-12');
-
-  // Twilio en dollars : converti au taux des minutes (1 $ = 1 €), puis + 30 %, facturé en euros. 10 $ → 10 € → 13,00 €.
-  const env2 = setup({ twilio: fakeTwilio({ usage: { last: { out: 10, in: 0, cost: '10', currency: 'USD' } } }) });
-  await env2.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env2.L1) });
-  env2.setNow(new Date('2027-01-01T01:00:00Z'));
-  const r3 = await env2.service.billPreviousMonth();
-  assert.equal(r3.invoiced, 1);
-  assert.equal(env2.invoiceItems[0].amountCents, 1300);
-  assert.equal(env2.invoiceItems[0].currency, 'eur');
-  const p2 = env2.AppBillingPeriod.rows[0];
-  assert.deepEqual(
-    { status: p2.status, currency: p2.currency, usdEurRate: p2.usdEurRate, costEurMicros: p2.costEurMicros, billedCents: p2.billedCents, billedCurrency: p2.billedCurrency },
-    { status: 'invoiced', currency: 'usd', usdEurRate: 1, costEurMicros: 10000000, billedCents: 1300, billedCurrency: 'eur' },
-  );
-
-  // Devise Twilio ni USD ni EUR : aucun taux décidé, rien n'est facturé.
-  const env3 = setup({ twilio: fakeTwilio({ usage: { last: { out: 10, in: 0, cost: '1', currency: 'GBP' } } }) });
-  await env3.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env3.L1) });
-  env3.setNow(new Date('2027-01-01T01:00:00Z'));
-  assert.equal((await env3.service.billPreviousMonth()).mismatch, 1);
-  assert.equal(env3.invoiceItems.length, 0);
-  assert.equal(env3.AppBillingPeriod.rows[0].status, 'currency_mismatch');
-
-  // Client Stripe déjà dans une autre devise : une ligne en euros est impossible, rien n'est facturé.
-  const usdItems = [];
-  const env4 = setup({
-    twilio: fakeTwilio({ usage: { last: { out: 10, in: 0, cost: '10', currency: 'USD' } } }),
-    stripe: { customerCurrency: async () => 'usd', createInvoiceItem: async (p) => { usdItems.push(p); return { id: 'ii_x' }; } },
-  });
-  await env4.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env4.L1) });
-  env4.setNow(new Date('2027-01-01T01:00:00Z'));
-  assert.equal((await env4.service.billPreviousMonth()).mismatch, 1);
-  assert.equal(usdItems.length, 0);
-  assert.equal(env4.AppBillingPeriod.rows[0].status, 'currency_mismatch');
-});
-
-test('application créée ce mois-ci : rien à facturer pour le mois précédent', async () => {
-  const env = setup({ twilio: fakeTwilio({ usage: { last: { out: 10, in: 0, cost: '1' } } }) });
-  await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
-  const r = await env.service.billPreviousMonth(); // 04/12/2026 : novembre, application pas encore créée
-  assert.equal(r.invoiced, 0);
-  assert.equal(env.invoiceItems.length, 0);
-});
-
-test('suppression : numéro rendu au compte principal (adresse et dossier d\'origine), réglages HARX rétablis, clé supprimée, sous-compte fermé', async () => {
+// ---------- ajout d'un numéro ----------
+test('ajout d\'un numéro : même dossier → clone repris (aucun nouveau clone), numéro déplacé, ligne prise', async () => {
   const env = setup();
-  const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
+  const out = await createDojoo(env);
+  env.twilio.calls.length = 0;
+  const added = await env.service.addNumber(C1, out.app.id, String(env.L2));
+  assert.ok(!env.twilio.calls.some((c) => c.op === 'cloneBundle'));
+  const move = env.twilio.calls.find((c) => c.op === 'moveNumber');
+  assert.deepEqual(move, { op: 'moveNumber', fromAccountSid: MAIN, pnSid: 'PN0004', toAccountSid: SUB, addressSid: 'ADclone1', bundleSid: 'BUsub1' });
+  assert.deepEqual(added.app.numbers.map((n) => n.phoneNumber), ['+33188000001', '+33188000004']);
+  assert.equal(added.app.phoneNumber, '+33188000001');
+  const line = env.PhoneNumber.rows.find((l) => same(l._id, env.L2));
+  assert.equal(line.status, 'connected_app');
+  // Déjà attribué, ou Telnyx : refusé.
+  await assert.rejects(env.service.addNumber(C1, out.app.id, String(env.L2)), (e) => e.code === 'NUMBER_ALREADY_CONNECTED');
+  await assert.rejects(env.service.addNumber(C1, out.app.id, String(env.LT)), (e) => e.code === 'NUMBER_PROVIDER_NOT_SUPPORTED');
+});
+
+test('ajout d\'un numéro : autre dossier → nouveau clone, adresse apparue avec CE clone ; échec du déplacement → tout rétabli', async () => {
+  const tw = fakeTwilio();
+  const env = setup({ twilio: tw });
+  const out = await createDojoo(env);
+  const fetchNumber = tw.ops.fetchNumber;
+  tw.ops.fetchNumber = async (a, pn) => ({ ...(await fetchNumber(a, pn)), bundleSid: 'BUautre', addressSid: 'ADautre' });
+  await env.service.addNumber(C1, out.app.id, String(env.L2));
+  const move = env.twilio.calls.filter((c) => c.op === 'moveNumber').at(-1);
+  assert.deepEqual([move.addressSid, move.bundleSid], ['ADclone2', 'BUsub2']);
+  // Retrait puis nouvel essai en échec : ligne rendue, numéro absent de l'application.
+  const env2 = setup();
+  const out2 = await createDojoo(env2);
+  env2.twilio.ops.moveNumber = async () => { throw new Error('refus'); };
+  await assert.rejects(env2.service.addNumber(C1, out2.app.id, String(env2.L2)), (e) => e.code === 'APP_NUMBER_ADD_FAILED' && e.status === 502);
+  assert.deepEqual(env2.ConnectedApp.rows[0].numbers.map((n) => n.twilioNumberSid), ['PN0001']);
+  const line = env2.PhoneNumber.rows.find((l) => same(l._id, env2.L2));
+  assert.equal(line.connectedAppId, null);
+  assert.equal(line.status, 'active');
+});
+
+// ---------- passage périodique ----------
+const call = (sid, seconds, endIso) => ({ sid, duration: String(seconds), endTime: endIso });
+
+test('passage : appels décomptés (1 minute entamée = 1 minute), entrants comme sortants, débit idempotent par appel', async () => {
+  const env = setup({ minutes: 100 });
+  const out = await createDojoo(env);
+  env.twilio.subCalls.push(call('CA1', 61, '2026-12-05T10:05:00Z'), call('CA2', 30, '2026-12-05T10:06:00Z'), call('CA3', 0, '2026-12-05T10:06:30Z'));
+  env.setNow(at('2026-12-05T10:07:00Z'));
+  const r1 = await env.service.syncApps();
+  assert.equal(r1.debitedMinutes, 3);
+  assert.equal(env.wallet.minutes, 97);
+  assert.deepEqual(env.wallet.debits.map((d) => d.keys[0]), ['app-call:CA1', 'app-call:CA2']);
+  // Deuxième passage (même liste relue avec le recouvrement) : rien de plus.
+  env.setNow(at('2026-12-05T10:08:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.wallet.minutes, 97);
+  const { apps, balanceMinutes } = await env.service.list(C1);
+  assert.equal(balanceMinutes, 97);
+  assert.deepEqual(apps[0].usage, { month: '2026-12', minutes: 3, calls: 2 });
+  assert.deepEqual(env.ConnectedApp.rows[0].usageCursor, at('2026-12-05T10:06:30Z'));
+  // Un appel antérieur à la création n'est jamais décompté.
+  env.twilio.subCalls.push(call('CAold', 120, '2026-12-04T09:00:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.wallet.minutes, 97);
+  assert.ok(out.app.id);
+});
+
+test('passage : application d\'avant le 05/12/2026 (sans curseur ni numbers) → point de départ, rien de rétroactif ; numéro lu comme numbers[0]', async () => {
+  const env = setup();
+  env.ConnectedApp.rows.push(Object.assign({
+    _id: new mongoose.Types.ObjectId(), companyId: new mongoose.Types.ObjectId(C1), name: 'Dojoo', subaccountSid: SUB, apiKeySid: 'SKold',
+    phoneNumberId: env.L1, phoneNumber: '+33188000001', twilioNumberSid: 'PN0001', mainAddressSid: 'ADmain', mainBundleSid: 'BUmain',
+    status: 'active', suspendedReason: null, createdAt: at('2026-12-04T10:00:00Z'), staleKeySids: [],
+  }));
+  Object.defineProperty(env.ConnectedApp.rows[0], 'save', { enumerable: false, value: async function save() { return this; } });
+  env.twilio.subNumbers.push({ sid: 'PN0001', phoneNumber: '+33188000001' });
+  env.twilio.subCalls.push(call('CAold', 600, '2026-12-05T09:00:00Z'));
+  const r = await env.service.syncApps();
+  assert.equal(r.debitedMinutes, 0);
+  assert.equal(r.removedNumbers, 0, 'le numéro historique n\'est pas pris pour un numéro acheté par l\'application');
+  assert.equal(env.wallet.minutes, 100);
+  const { apps } = await env.service.list(C1);
+  assert.deepEqual(apps[0].numbers, [{ phoneNumberId: String(env.L1), phoneNumber: '+33188000001', sms: false }]);
+  assert.ok(!('apiKeySid' in apps[0]));
+});
+
+test('passage : solde épuisé pendant un appel → l\'appel va au bout, dette, pause (e-mail) ; recharge → dette prise d\'abord puis reprise', async () => {
+  const env = setup({ minutes: 5 });
+  const out = await createDojoo(env);
+  env.twilio.subCalls.push(call('CA1', 8 * 60 + 1, '2026-12-05T10:10:00Z')); // 9 minutes, 5 au solde
+  env.setNow(at('2026-12-05T10:11:00Z'));
+  const r = await env.service.syncApps();
+  assert.equal(r.suspended, 1);
+  assert.equal(env.wallet.minutes, 0);
+  let row = env.ConnectedApp.rows[0];
+  assert.equal(row.owedMinutes, 4);
+  assert.deepEqual([row.status, row.suspendedReason], ['suspended', 'balance']);
+  assert.ok(env.twilio.calls.some((c) => c.op === 'setAccountStatus' && c.accountSid === SUB && c.status === 'suspended'));
+  assert.equal(env.mails.length, 1);
+  assert.match(env.mails[0].subject, /en pause/);
+  assert.match(env.mails[0].text, /4 minutes consommées au-delà du solde/);
+  // « Reprendre » refusé tant que le solde est nul ou la dette impayée.
+  await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_NO_BALANCE' && e.status === 409 && e.extra.owedMinutes === 4);
+  // Recharge partielle (3) : dette ramenée à 1, toujours en pause.
+  env.wallet.minutes = 3;
+  await env.service.syncApps();
+  row = env.ConnectedApp.rows[0];
+  assert.deepEqual([row.owedMinutes, env.wallet.minutes, row.status], [1, 0, 'suspended']);
+  // Recharge (60) : dette payée (1), reprise automatique.
+  env.wallet.minutes = 60;
+  const r2 = await env.service.syncApps();
+  row = env.ConnectedApp.rows[0];
+  assert.equal(r2.resumed, 1);
+  assert.deepEqual([row.owedMinutes, env.wallet.minutes, row.status, row.suspendedReason], [0, 59, 'active', null]);
+  assert.equal(env.twilio.calls.filter((c) => c.op === 'setAccountStatus').at(-1).status, 'active');
+  const view = (await env.service.list(C1)).apps[0];
+  assert.deepEqual([view.status, view.suspendedReason, view.owedMinutes], ['active', null, 0]);
+});
+
+test('passage : une suspension MANUELLE n\'est jamais levée ni touchée ; « Reprendre » la lève si le solde est positif', async () => {
+  const env = setup({ minutes: 50 });
+  const out = await createDojoo(env);
+  await env.service.suspend(C1, out.app.id);
+  env.twilio.calls.length = 0;
+  const r = await env.service.syncApps();
+  assert.equal(r.checked, 0);
+  assert.ok(!env.twilio.calls.some((c) => c.op === 'setAccountStatus'));
+  assert.equal(env.ConnectedApp.rows[0].suspendedReason, 'manual');
+  const resumed = await env.service.resume(C1, out.app.id);
+  assert.deepEqual([resumed.app.status, resumed.app.suspendedReason], ['active', null]);
+  // Solde nul : « Reprendre » refusé.
+  await env.service.suspend(C1, out.app.id);
+  env.wallet.minutes = 0;
+  await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_NO_BALANCE');
+});
+
+test('passage : alerte à 30 minutes envoyée UNE fois, réarmée quand le solde repasse au-dessus', async () => {
+  const env = setup({ minutes: 40 });
+  await createDojoo(env);
+  await env.service.syncApps();
+  assert.equal(env.mails.length, 0);
+  env.wallet.minutes = 30;
+  const r = await env.service.syncApps();
+  assert.equal(r.alerts, 1);
+  await env.service.syncApps();
+  env.wallet.minutes = 12;
+  await env.service.syncApps();
+  assert.equal(env.mails.length, 1, 'une seule alerte');
+  assert.match(env.mails[0].subject, /plus que 30 minutes/);
+  assert.equal(env.mails[0].to, 'titulaire@example.test');
+  env.wallet.minutes = 200;
+  await env.service.syncApps();
+  assert.equal(env.ConnectedApp.rows[0].lowBalanceAlertAt, null);
+  env.wallet.minutes = 25;
+  await env.service.syncApps();
+  assert.equal(env.mails.length, 2, 'réarmée');
+  // Disponible = minutes − réserve des appels en cours.
+  env.wallet.minutes = 40; env.wallet.reserved = 15;
+  assert.equal((await env.service.list(C1)).balanceMinutes, 25);
+});
+
+test('garde des numéros : un numéro acheté par l\'application dans son sous-compte est retiré, journalisé, titulaire prévenu', async () => {
+  const env = setup();
+  await createDojoo(env);
+  env.twilio.subNumbers.push({ sid: 'PNachat', phoneNumber: '+33999000000' });
+  const r = await env.service.syncApps();
+  assert.equal(r.removedNumbers, 1);
+  assert.deepEqual(env.twilio.calls.filter((c) => c.op === 'releaseNumber').map((c) => [c.accountSid, c.pnSid]), [[SUB, 'PNachat']]);
+  assert.ok(!env.twilio.calls.some((c) => c.op === 'releaseNumber' && c.pnSid === 'PN0001'));
+  assert.ok(env.logs.some((m) => /retiré.*\+33999000000/.test(m)));
+  assert.equal(env.mails.length, 1);
+  assert.match(env.mails[0].text, /\+33999000000/);
+  assert.match(env.mails[0].text, /Seul HARX achète les numéros/);
+});
+
+test('passage : un échec Twilio sur une application n\'empêche pas les autres', async () => {
+  const env = setup();
+  await createDojoo(env);
+  env.twilio.ops.listCalls = async () => { throw new Error('indisponible'); };
+  env.ConnectedApp.rows[0].usageCursor = at('2026-12-05T09:00:00Z');
+  const r = await env.service.syncApps();
+  assert.equal(r.failed, 1);
+});
+
+// ---------- suppression ----------
+test('suppression : TOUS les numéros rendus au compte principal (adresse et dossier d\'origine), réglages HARX rétablis, sous-compte fermé', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.addNumber(C1, out.app.id, String(env.L2));
+  env.ConnectedApp.rows[0].apiKeySid = 'SKold';
   env.twilio.calls.length = 0;
   const del = await env.service.remove(C1, out.app.id);
-  const move = env.twilio.calls.find((c) => c.op === 'moveNumber');
-  assert.deepEqual(move, { op: 'moveNumber', fromAccountSid: 'ACsub0000000000000000000000000001', pnSid: 'PN0001', toAccountSid: MAIN, addressSid: 'ADmain', bundleSid: 'BUmain' });
-  const restore = env.twilio.calls.find((c) => c.op === 'updateNumber');
-  assert.equal(restore.accountSid, MAIN);
-  assert.match(restore.fields.voiceUrl, /inbound-call/);
-  assert.ok(env.twilio.calls.some((c) => c.op === 'deleteKey' && c.keySid === 'SKkey1'));
+  const moves = env.twilio.calls.filter((c) => c.op === 'moveNumber');
+  assert.deepEqual(moves.map((m) => [m.fromAccountSid, m.pnSid, m.toAccountSid, m.addressSid, m.bundleSid]), [
+    [SUB, 'PN0001', MAIN, 'ADmain', 'BUmain'], [SUB, 'PN0004', MAIN, 'ADmain', 'BUmain'],
+  ]);
+  const restores = env.twilio.calls.filter((c) => c.op === 'updateNumber');
+  assert.ok(restores.every((u) => u.accountSid === MAIN && /inbound-call/.test(u.fields.voiceUrl)));
+  assert.equal(restores.length, 2);
+  assert.ok(env.twilio.calls.some((c) => c.op === 'deleteKey' && c.keySid === 'SKold'));
   const last = env.twilio.calls.at(-1);
   assert.deepEqual([last.op, last.status], ['setAccountStatus', 'closed']);
   assert.equal(del.app.status, 'closed');
-  const line = env.PhoneNumber.rows.find((l) => same(l._id, env.L1));
-  assert.equal(line.connectedAppId, null);
-  assert.equal(line.status, 'active');
-  assert.ok(!('connectedAppPreviousStatus' in line));
-  assert.deepEqual(await env.service.list(C1), []);
+  for (const id of [env.L1, env.L2]) {
+    const line = env.PhoneNumber.rows.find((l) => same(l._id, id));
+    assert.equal(line.connectedAppId, null);
+    assert.equal(line.status, 'active');
+    assert.ok(!('connectedAppPreviousStatus' in line));
+  }
+  assert.deepEqual((await env.service.list(C1)).apps, []);
 });
 
-test('suppression : numéro non rendu chez l\'opérateur = application gardée (502), numéro toujours hors HARX', async () => {
-  const env = setup({ twilio: fakeTwilio() });
-  const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) });
-  env.twilio.ops.moveNumber = async () => { throw new Error('refus'); };
-  await assert.rejects(env.service.remove(C1, out.app.id), (e) => e.code === 'APP_NUMBER_RETURN_FAILED' && e.status === 502);
-  assert.equal(env.ConnectedApp.rows[0].status, 'active');
-  assert.equal(env.PhoneNumber.rows.find((l) => same(l._id, env.L1)).status, 'connected_app');
+test('suppression : second numéro non rendu = application gardée (502) avec ce seul numéro ; le premier est rendu à HARX', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.addNumber(C1, out.app.id, String(env.L2));
+  const move = env.twilio.ops.moveNumber;
+  env.twilio.ops.moveNumber = async (a) => { if (a.pnSid === 'PN0004') throw new Error('refus'); return move(a); };
+  await assert.rejects(env.service.remove(C1, out.app.id), (e) => e.code === 'APP_NUMBER_RETURN_FAILED' && e.status === 502 && /\+33188000004/.test(e.message));
+  const row = env.ConnectedApp.rows[0];
+  assert.equal(row.status, 'active');
+  assert.deepEqual(row.numbers.map((n) => n.twilioNumberSid), ['PN0004']);
+  assert.equal(env.PhoneNumber.rows.find((l) => same(l._id, env.L1)).status, 'active');
+  assert.equal(env.PhoneNumber.rows.find((l) => same(l._id, env.L2)).status, 'connected_app');
 });
 
 // ---------- contrôleur : garde titulaire ----------
@@ -408,20 +523,20 @@ test('garde : un membre (non titulaire) reçoit 403 et le service n\'est jamais 
   let called = 0;
   const service = new Proxy({}, { get: () => async () => { called += 1; return { app: {} }; } });
   const c = createConnectedAppsController({ guard: guardAs({ userId: 'u2', companyId: C1, role: 'member', isOwner: false }), service });
+  assert.equal(c.setCap, undefined, 'plus de plafond');
   for (const [fn, req] of [
     ['list', { query: { companyId: C1 } }],
     ['create', { body: { companyId: C1, name: 'Dojoo', phoneNumberId: '64b0000000000000000000a1' } }],
     ['rotateSecret', { params: { id: 'x' }, body: { companyId: C1 } }],
+    ['addNumber', { params: { id: 'x' }, body: { companyId: C1, phoneNumberId: '64b0000000000000000000a1' } }],
     ['suspend', { params: { id: 'x' }, body: { companyId: C1 } }],
     ['resume', { params: { id: 'x' }, body: { companyId: C1 } }],
-    ['setCap', { params: { id: 'x' }, body: { companyId: C1, monthlyCapCents: 100 } }],
     ['remove', { params: { id: 'x' }, query: { companyId: C1 } }],
   ]) {
     const res = resMock();
     await c[fn](req, res);
     assert.equal(res.statusCode, 403, fn);
   }
-  // Titulaire d'une AUTRE entreprise : 403 aussi.
   const other = createConnectedAppsController({ guard: guardAs({ userId: 'u3', companyId: C2, role: 'owner', isOwner: true }), service });
   const res = resMock();
   await other.list({ query: { companyId: C1 } }, res);
@@ -429,16 +544,29 @@ test('garde : un membre (non titulaire) reçoit 403 et le service n\'est jamais 
   assert.equal(called, 0);
 });
 
-test('contrôleur : le titulaire crée (201, secret dans la réponse seulement, pas de cache) ; numéro Telnyx → 409 avec message français', async () => {
-  const env = setup();
+test('contrôleur : création 201 { app, authToken } sans cache ; liste { apps, balanceMinutes } ; reprise sans solde → 409 ; Telnyx → 409', async () => {
+  const env = setup({ minutes: 0 });
   const c = createConnectedAppsController({ guard: guardAs({ userId: 'u1', companyId: C1, role: 'owner', isOwner: true }), service: env.service });
   const res = resMock();
   await c.create({ body: { companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1) } }, res);
   assert.equal(res.statusCode, 201);
-  assert.equal(res.body.data.apiKeySecret, `${SECRET}-1`);
-  assert.equal(res.body.data.accountSid, 'ACsub0000000000000000000000000001');
+  assert.equal(res.body.authToken, `${TOKEN}-1`);
+  assert.equal(res.body.app.accountSid, SUB);
+  assert.deepEqual(res.body.data, { app: res.body.app, authToken: res.body.authToken });
   assert.equal(res.headers['Cache-Control'], 'no-store');
   assert.equal(env.ConnectedApp.rows[0].createdBy, 'u1');
+  const resL = resMock();
+  await c.list({ query: { companyId: C1 } }, resL);
+  assert.deepEqual(Object.keys(resL.body.data).sort(), ['apps', 'balanceMinutes']);
+  assert.equal(resL.body.balanceMinutes, 0);
+  assert.equal(resL.body.apps.length, 1);
+  const resS = resMock();
+  await c.suspend({ params: { id: res.body.app.id }, body: { companyId: C1 } }, resS);
+  assert.equal(resS.body.app.suspendedReason, 'manual');
+  const resR = resMock();
+  await c.resume({ params: { id: res.body.app.id }, body: { companyId: C1 } }, resR);
+  assert.equal(resR.statusCode, 409);
+  assert.equal(resR.body.code, 'APP_NO_BALANCE');
   const res2 = resMock();
   await c.create({ body: { companyId: C1, name: 'Autre', phoneNumberId: String(env.LT) } }, res2);
   assert.equal(res2.statusCode, 409);
@@ -447,10 +575,6 @@ test('contrôleur : le titulaire crée (201, secret dans la réponse seulement, 
   const res3 = resMock();
   await c.list({ query: { companyId: 'pas-un-id' } }, res3);
   assert.equal(res3.statusCode, 400);
-  const res4 = resMock();
-  await c.setCap({ params: { id: res.body.data.id }, body: { companyId: C1 } }, res4);
-  assert.equal(res4.statusCode, 400);
-  assert.equal(res4.body.code, 'APP_CAP_INVALID');
 });
 
 test('liste des lignes HARX : un numéro attribué à une application connectée n\'y figure plus', async () => {
@@ -463,71 +587,22 @@ test('liste des lignes HARX : un numéro attribué à une application connectée
   assert.deepEqual(out.map((l) => l.phoneNumber), ['+33188000003']);
 });
 
-test('clé : droit déclaré invalide par Twilio retiré puis clé recréée sans lui (jamais de droit en plus)', async () => {
+test('twilioOpsFrom : token lu par le compte principal ; rotation faite AU NOM du sous-compte (secondaire puis promotion)', async () => {
   const seen = [];
-  const errors = [];
-  const t = { createKey: async (sid, name, policy) => {
-    seen.push(policy.allow);
-    if (policy.allow.includes('/twilio/phone-numbers/active-numbers/update')) throw new Error("assertion '/twilio/phone-numbers/active-numbers/update' is invalid");
-    return { sid: 'SKok', secret: 'x' };
-  } };
-  const key = await S.createRestrictedKey(t, 'ACsub', 'Dojoo (HARX)', { error: (m) => errors.push(m) });
-  assert.equal(key.sid, 'SKok');
-  assert.equal(seen.length, 2);
-  assert.deepEqual(seen[1], S.APP_KEY_POLICY.allow.filter((p) => p !== '/twilio/phone-numbers/active-numbers/update'));
-  assert.match(errors[0], /retiré de la clé : \/twilio\/phone-numbers\/active-numbers\/update/);
-  // Toute autre erreur remonte sans nouvel essai.
-  let n = 0;
-  await assert.rejects(S.createRestrictedKey({ createKey: async () => { n += 1; throw new Error('boom'); } }, 'ACsub', 'X', {}), /boom/);
-  assert.equal(n, 1);
+  const main = { api: { v2010: { accounts: (sid) => ({ fetch: async () => { seen.push(['fetch', sid]); return { sid, authToken: 'tok' }; } }) } } };
+  const clientFor = (sid, token) => {
+    seen.push(['clientFor', sid, token]);
+    return { accounts: { v1: {
+      secondaryAuthToken: () => ({ create: async () => { seen.push(['secondary']); } }),
+      authTokenPromotion: () => ({ update: async () => { seen.push(['promote']); } }),
+    } } };
+  };
+  const ops = S.twilioOpsFrom(main, 'ACmain', { clientFor });
+  assert.equal(await ops.fetchAuthToken('ACsub'), 'tok');
+  await ops.rotateAuthToken('ACsub', 'tok');
+  assert.deepEqual(seen, [['fetch', 'ACsub'], ['clientFor', 'ACsub', 'tok'], ['secondary'], ['promote']]);
 });
 
-test('twilioOpsFrom : clé du sous-compte créée avec le client du compte principal (AccountSid = sous-compte) ; orpheline supprimée', async () => {
-  const S = await import('../services/connectedApps.js');
-  const seen = [];
-  let fail = false;
-  const main = { iam: { v1: {
-    newApiKey: { create: async (p) => { seen.push(['create', p]); if (fail) throw new Error(`bad request when creating policy/assignment for key SK${'a'.repeat(32)}`); return { sid: 'SKnew', secret: 'sec' }; } },
-    apiKey: (sid) => ({ remove: async () => { seen.push(['remove', sid]); } }),
-  } } };
-  const ops = S.twilioOpsFrom(main, 'ACmain');
-  assert.deepEqual(await ops.createKey('ACsub', 'App (HARX)', S.APP_KEY_POLICY), { sid: 'SKnew', secret: 'sec' });
-  assert.equal(seen[0][1].accountSid, 'ACsub');
-  assert.equal(seen[0][1].keyType, 'restricted');
-  fail = true;
-  await assert.rejects(ops.createKey('ACsub', 'X', { allow: [] }), /policy\/assignment/);
-  assert.deepEqual(seen.at(-1), ['remove', `SK${'a'.repeat(32)}`]);
-});
-
-test('création sans dossier réglementaire (numéro US) : adresse du numéro recréée dans le sous-compte, aucun clone', async () => {
-  const tw = fakeTwilio();
-  const fetchNumber = tw.ops.fetchNumber;
-  tw.ops.fetchNumber = async (...a) => ({ ...(await fetchNumber(...a)), bundleSid: null });
-  const env = setup({ twilio: tw });
-  await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
-  const ops = env.twilio.calls.map((c) => c.op).filter((op) => ['createAddress', 'cloneBundle', 'listAddresses', 'moveNumber'].includes(op));
-  assert.deepEqual(ops, ['createAddress', 'moveNumber']);
-  const move = env.twilio.calls.find((c) => c.op === 'moveNumber');
-  assert.deepEqual([move.addressSid, move.bundleSid ?? null], ['ADsub', null]);
-});
-
-test('création : dossier cloné sans adresse dans le sous-compte → échec explicite, retour en arrière', async () => {
-  const tw = fakeTwilio();
-  tw.ops.listAddresses = async () => [];
-  const env = setup({ twilio: tw });
-  await assert.rejects(env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' }));
-  assert.ok(!env.twilio.calls.some((c) => c.op === 'moveNumber'));
-  assert.ok(env.twilio.calls.some((c) => c.op === 'setAccountStatus' && c.status === 'closed'));
-});
-
-test('création : numéro avec dossier mais sans adresse (mobile UK) → dossier cloné transmis seul, aucune adresse cherchée', async () => {
-  const tw = fakeTwilio();
-  const fetchNumber = tw.ops.fetchNumber;
-  tw.ops.fetchNumber = async (...a) => ({ ...(await fetchNumber(...a)), addressSid: null });
-  tw.ops.listAddresses = async () => { throw new Error('ne doit pas être appelé'); };
-  const env = setup({ twilio: tw });
-  await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
-  const move = env.twilio.calls.find((c) => c.op === 'moveNumber');
-  assert.deepEqual([move.addressSid ?? null, move.bundleSid], [null, 'BUsub']);
-  assert.ok(!env.twilio.calls.some((c) => c.op === 'createAddress'));
+test('minutes décomptées : 1 minute entamée = 1 minute', () => {
+  assert.deepEqual([0, 1, 59, 60, 61, 120, 121].map(S.billedMinutes), [0, 1, 1, 1, 2, 2, 3]);
 });
