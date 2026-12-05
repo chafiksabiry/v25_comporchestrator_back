@@ -86,6 +86,7 @@ function fakeTwilio({ failOn = null, usage = {} } = {}) {
       fetchNumber: async (accountSid, pnSid) => { note('fetchNumber', { accountSid, pnSid }); return { sid: pnSid, addressSid: 'ADmain', bundleSid: 'BUmain', voiceUrl: 'https://recette.example/api/phone-numbers/webhooks/twilio/inbound-call', voiceMethod: 'POST', smsUrl: '' }; },
       fetchAddress: async (accountSid, sid) => { note('fetchAddress', { accountSid, sid }); return { customerName: 'Entreprise Fictive', street: '1 rue Exemple', city: 'Paris', region: 'IDF', postalCode: '75001', isoCountry: 'FR' }; },
       createAddress: async (accountSid, fields) => { note('createAddress', { accountSid, fields }); return { sid: 'ADsub' }; },
+      listAddresses: async (accountSid) => { note('listAddresses', { accountSid }); return [{ sid: 'ADclone' }]; },
       cloneBundle: async (bundleSid, targetAccountSid) => { note('cloneBundle', { bundleSid, targetAccountSid }); return { sid: 'BUsub', status: 'twilio-approved' }; },
       moveNumber: async (args) => { note('moveNumber', args); },
       updateNumber: async (accountSid, pnSid, fields) => { note('updateNumber', { accountSid, pnSid, fields }); },
@@ -128,17 +129,17 @@ function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-04T10:00:
 }
 
 // ---------- tests ----------
-test('création : sous-compte → adresse → clone du dossier → déplacement du numéro → clé restreinte, dans cet ordre', async () => {
+test('création : sous-compte → clone du dossier → adresse du clone → déplacement du numéro → clé restreinte, dans cet ordre', async () => {
   const env = setup();
   const out = await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
-  const ops = env.twilio.calls.map((c) => c.op).filter((op) => ['createSubaccount', 'createAddress', 'cloneBundle', 'moveNumber', 'createKey'].includes(op));
-  assert.deepEqual(ops, ['createSubaccount', 'createAddress', 'cloneBundle', 'moveNumber', 'createKey']);
+  const ops = env.twilio.calls.map((c) => c.op).filter((op) => ['createSubaccount', 'createAddress', 'cloneBundle', 'listAddresses', 'moveNumber', 'createKey'].includes(op));
+  // Avec dossier réglementaire : AUCUNE adresse recréée (Twilio la refuse : « not contained in bundle »), celle du clone est utilisée.
+  assert.deepEqual(ops, ['createSubaccount', 'cloneBundle', 'listAddresses', 'moveNumber', 'createKey']);
   const c = Object.fromEntries(env.twilio.calls.map((x) => [x.op, x]));
   assert.equal(c.createSubaccount.friendlyName, 'NIPUX EXPERTS – Dojoo');
-  assert.equal(c.createAddress.accountSid, 'ACsub0000000000000000000000000001');
-  assert.equal(c.createAddress.fields.postalCode, '75001');
+  assert.equal(c.listAddresses.accountSid, 'ACsub0000000000000000000000000001');
   assert.deepEqual([c.cloneBundle.bundleSid, c.cloneBundle.targetAccountSid], ['BUmain', 'ACsub0000000000000000000000000001']);
-  assert.deepEqual(c.moveNumber, { op: 'moveNumber', fromAccountSid: MAIN, pnSid: 'PN0001', toAccountSid: 'ACsub0000000000000000000000000001', addressSid: 'ADsub', bundleSid: 'BUsub' });
+  assert.deepEqual(c.moveNumber, { op: 'moveNumber', fromAccountSid: MAIN, pnSid: 'PN0001', toAccountSid: 'ACsub0000000000000000000000000001', addressSid: 'ADclone', bundleSid: 'BUsub' });
   assert.equal(c.createKey.accountSid, 'ACsub0000000000000000000000000001');
   assert.deepEqual(c.createKey.policy, S.APP_KEY_POLICY);
   // Droits : voix et numéros en lecture / mise à jour, jamais d'achat de numéro ni de gestion du compte ou des clés.
@@ -496,4 +497,25 @@ test('twilioOpsFrom : clé du sous-compte créée avec le client du compte princ
   fail = true;
   await assert.rejects(ops.createKey('ACsub', 'X', { allow: [] }), /policy\/assignment/);
   assert.deepEqual(seen.at(-1), ['remove', `SK${'a'.repeat(32)}`]);
+});
+
+test('création sans dossier réglementaire (numéro US) : adresse du numéro recréée dans le sous-compte, aucun clone', async () => {
+  const tw = fakeTwilio();
+  const fetchNumber = tw.ops.fetchNumber;
+  tw.ops.fetchNumber = async (...a) => ({ ...(await fetchNumber(...a)), bundleSid: null });
+  const env = setup({ twilio: tw });
+  await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
+  const ops = env.twilio.calls.map((c) => c.op).filter((op) => ['createAddress', 'cloneBundle', 'listAddresses', 'moveNumber'].includes(op));
+  assert.deepEqual(ops, ['createAddress', 'moveNumber']);
+  const move = env.twilio.calls.find((c) => c.op === 'moveNumber');
+  assert.deepEqual([move.addressSid, move.bundleSid ?? null], ['ADsub', null]);
+});
+
+test('création : dossier cloné sans adresse dans le sous-compte → échec explicite, retour en arrière', async () => {
+  const tw = fakeTwilio();
+  tw.ops.listAddresses = async () => [];
+  const env = setup({ twilio: tw });
+  await assert.rejects(env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' }));
+  assert.ok(!env.twilio.calls.some((c) => c.op === 'moveNumber'));
+  assert.ok(env.twilio.calls.some((c) => c.op === 'setAccountStatus' && c.status === 'closed'));
 });
