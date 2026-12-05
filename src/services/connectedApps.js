@@ -1,5 +1,4 @@
 import mongoose from 'mongoose';
-import twilio from 'twilio';
 import { config } from '../config/env.js';
 
 /**
@@ -54,19 +53,17 @@ export const BILLED_USAGE_CATEGORIES = Object.freeze(['calls']);
 export const READ_USAGE_CATEGORIES = Object.freeze(['calls', 'calls-inbound', 'calls-outbound', 'phonenumbers']);
 
 /**
- * Droits de la clé API restreinte (Policy de POST https://iam.twilio.com/v1/Keys, KeyType=restricted).
- * Noms relevés le 04/12/2026 dans les PDF de permissions liés depuis https://www.twilio.com/docs/iam/api-keys/restricted-api-keys :
- *  - « Voice Permissions » : /twilio/voice/calls/{create,read,list,update}, /twilio/voice/calls-recordings/{list,read},
- *    /twilio/voice/recordings/{list,read} ;
- *  - « Phone Numbers Permissions » : twilio/phone-numbers/active-numbers/{list,update} (IncomingPhoneNumbers).
- *    « active-numbers/read » figure dans le PDF mais l'API Twilio la refuse (« assertion 'twilio/phone-numbers/active-numbers/read' is
- *    invalid », recette 04/12/2026) : retirée ; « list » suffit pour retrouver le numéro, « update » pour régler son webhook.
- * Format { allow: [...] } relevé dans l'exemple « createRestrictedKey » de https://www.twilio.com/docs/iam/api-keys/key-resource-v1.
+ * Droits de la clé API restreinte (Policy de POST https://iam.twilio.com/v1/Keys, KeyType=restricted, format { allow: [...] } de
+ * l'exemple « createRestrictedKey » de https://www.twilio.com/docs/iam/api-keys/key-resource-v1).
+ * TESTÉS UN PAR UN contre l'API Twilio le 05/12/2026 (clé créée puis supprimée, sur un sous-compte de test créé avec les identifiants
+ * du compte principal, puis fermé) :
+ *  - acceptés : /twilio/voice/calls/{create,read,list,update}, /twilio/voice/recordings/{list,read},
+ *    /twilio/phone-numbers/active-numbers/{list,read,update}, et la liste complète ci-dessous en une seule clé ;
+ *  - REFUSÉS : /twilio/voice/calls-recordings/{list,read} (« bad request when creating policy/assignment », code 70002, alors qu'ils
+ *    figurent dans le PDF « Voice Permissions ») ; « twilio/phone-numbers/… » SANS barre initiale (« assertion … is invalid »).
+ *    Les enregistrements d'un appel restent lisibles par /twilio/voice/recordings/list (filtre CallSid).
  * Volontairement ABSENTS : active-numbers/create et /delete (achat, résiliation de numéro), available-numbers (recherche),
  * regulatory-compliance, iam (gestion des clés), comptes.
- * Écriture EXACTE de chaque PDF (vérifiée le 04/12/2026) : les droits Voix commencent par « /twilio/voice/… », les droits Numéros
- * par « twilio/phone-numbers/… » SANS barre oblique initiale. Une barre ajoutée aux droits Numéros a fait refuser la clé par Twilio en
- * recette (« bad request when creating policy/assignment for key SK… », 04/12/2026).
  */
 export const APP_KEY_POLICY = Object.freeze({
   allow: Object.freeze([
@@ -74,12 +71,11 @@ export const APP_KEY_POLICY = Object.freeze({
     '/twilio/voice/calls/read',
     '/twilio/voice/calls/list',
     '/twilio/voice/calls/update',
-    '/twilio/voice/calls-recordings/list',
-    '/twilio/voice/calls-recordings/read',
     '/twilio/voice/recordings/list',
     '/twilio/voice/recordings/read',
-    'twilio/phone-numbers/active-numbers/list',
-    'twilio/phone-numbers/active-numbers/update',
+    '/twilio/phone-numbers/active-numbers/list',
+    '/twilio/phone-numbers/active-numbers/read',
+    '/twilio/phone-numbers/active-numbers/update',
   ]),
 });
 
@@ -247,18 +243,8 @@ export function appView(app, usage = null) {
  * @param {object} client client Twilio du compte principal (phoneNumberService.twilioClient)
  * @param {string} mainAccountSid
  */
-export function twilioOpsFrom(client, mainAccountSid, makeClient = (sid, token) => twilio(sid, token)) {
+export function twilioOpsFrom(client, mainAccountSid) {
   const acct = (sid) => client.api.v2010.accounts(sid);
-  // Client authentifié AU NOM du compte visé : la clé d'un sous-compte est créée avec les identifiants de ce sous-compte (SID + jeton,
-  // lus par le compte principal : GET /2010-04-01/Accounts/{sub} renvoie auth_token au compte parent). Avec les identifiants du compte
-  // principal, Twilio crée la clé puis refuse ses droits (« bad request when creating policy/assignment », recette 04/12/2026, même avec
-  // les seuls droits Voix conformes au PDF). NON VÉRIFIÉ avant la recette : que cette authentification lève l'erreur.
-  const clientFor = async (accountSid) => {
-    if (!accountSid || accountSid === mainAccountSid) return client;
-    const a = await acct(accountSid).fetch();
-    if (!a?.authToken) throw new Error(`jeton du sous-compte ${accountSid} illisible`);
-    return makeClient(accountSid, a.authToken);
-  };
   return {
     mainAccountSid,
     // POST /2010-04-01/Accounts (FriendlyName) : sous-compte du compte principal.
@@ -283,8 +269,9 @@ export function twilioOpsFrom(client, mainAccountSid, makeClient = (sid, token) 
     },
     updateNumber: async (accountSid, pnSid, fields) => { await acct(accountSid).incomingPhoneNumbers(pnSid).update(fields); },
     // POST https://iam.twilio.com/v1/Keys (AccountSid, FriendlyName, KeyType=restricted, Policy). Le secret n'est rendu qu'ici.
+    // Identifiants du compte principal, AccountSid = sous-compte : testé avec succès contre Twilio le 05/12/2026.
     createKey: async (accountSid, friendlyName, policy) => {
-      const c = await clientFor(accountSid);
+      const c = client;
       try {
         const k = await c.iam.v1.newApiKey.create({ accountSid, friendlyName: friendlyName.slice(0, 64), keyType: 'restricted', policy });
         return { sid: k.sid, secret: k.secret };
@@ -295,10 +282,10 @@ export function twilioOpsFrom(client, mainAccountSid, makeClient = (sid, token) 
         throw e;
       }
     },
-    // DELETE https://iam.twilio.com/v1/Keys/{sid} avec les identifiants du compte de la clé ; repli sur
-    // DELETE /2010-04-01/Accounts/{sub}/Keys/{sid} (identifiants du compte principal).
+    // DELETE https://iam.twilio.com/v1/Keys/{sid} (identifiants du compte principal : clés de test d'un sous-compte supprimées ainsi
+    // avec succès le 05/12/2026) ; repli sur DELETE /2010-04-01/Accounts/{sub}/Keys/{sid}.
     deleteKey: async (accountSid, keySid) => {
-      try { await (await clientFor(accountSid)).iam.v1.apiKey(keySid).remove(); } catch (e) {
+      try { await client.iam.v1.apiKey(keySid).remove(); } catch (e) {
         if (e?.status === 404 || e?.status === 403 || e?.status === 401) await acct(accountSid).keys(keySid).remove();
         else throw e;
       }

@@ -143,10 +143,11 @@ test('création : sous-compte → adresse → clone du dossier → déplacement 
   assert.deepEqual(c.createKey.policy, S.APP_KEY_POLICY);
   // Droits : voix et numéros en lecture / mise à jour, jamais d'achat de numéro ni de gestion du compte ou des clés.
   assert.ok(S.APP_KEY_POLICY.allow.includes('/twilio/voice/calls/create'));
-  // Écriture exacte des PDF Twilio : Voix avec barre initiale, Numéros sans (une barre en trop fait refuser la clé).
-  assert.ok(S.APP_KEY_POLICY.allow.includes('twilio/phone-numbers/active-numbers/update'));
-  assert.ok(S.APP_KEY_POLICY.allow.filter((p) => p.includes('phone-numbers')).every((p) => p.startsWith('twilio/')));
-  assert.ok(S.APP_KEY_POLICY.allow.filter((p) => p.includes('/voice/')).every((p) => p.startsWith('/twilio/voice/')));
+  // Liste exacte, testée droit par droit contre l'API Twilio le 05/12/2026 (calls-recordings refusés ; barre initiale partout).
+  assert.deepEqual([...S.APP_KEY_POLICY.allow], ['/twilio/voice/calls/create', '/twilio/voice/calls/read', '/twilio/voice/calls/list',
+    '/twilio/voice/calls/update', '/twilio/voice/recordings/list', '/twilio/voice/recordings/read', '/twilio/phone-numbers/active-numbers/list',
+    '/twilio/phone-numbers/active-numbers/read', '/twilio/phone-numbers/active-numbers/update']);
+  assert.ok(!S.APP_KEY_POLICY.allow.some((p) => p.includes('calls-recordings')));
   assert.ok(!S.APP_KEY_POLICY.allow.some((p) => /active-numbers\/(create|delete)|available-numbers|iam|accounts|regulatory/.test(p)));
   // Réponse : identifiants et secret (une fois).
   assert.equal(out.app.accountSid, 'ACsub0000000000000000000000000001');
@@ -461,62 +462,38 @@ test('liste des lignes HARX : un numéro attribué à une application connectée
   assert.deepEqual(out.map((l) => l.phoneNumber), ['+33188000003']);
 });
 
-test('clé : droit déclaré invalide par Twilio retiré puis clé recréée sans lui (jamais de droit en plus) ; « read » des numéros absent', async () => {
-  assert.ok(!S.APP_KEY_POLICY.allow.includes('twilio/phone-numbers/active-numbers/read'));
+test('clé : droit déclaré invalide par Twilio retiré puis clé recréée sans lui (jamais de droit en plus)', async () => {
   const seen = [];
   const errors = [];
   const t = { createKey: async (sid, name, policy) => {
     seen.push(policy.allow);
-    if (policy.allow.includes('twilio/phone-numbers/active-numbers/update')) throw new Error("assertion 'twilio/phone-numbers/active-numbers/update' is invalid");
+    if (policy.allow.includes('/twilio/phone-numbers/active-numbers/update')) throw new Error("assertion '/twilio/phone-numbers/active-numbers/update' is invalid");
     return { sid: 'SKok', secret: 'x' };
   } };
   const key = await S.createRestrictedKey(t, 'ACsub', 'Dojoo (HARX)', { error: (m) => errors.push(m) });
   assert.equal(key.sid, 'SKok');
   assert.equal(seen.length, 2);
-  assert.deepEqual(seen[1], S.APP_KEY_POLICY.allow.filter((p) => p !== 'twilio/phone-numbers/active-numbers/update'));
-  assert.match(errors[0], /retiré de la clé : twilio\/phone-numbers\/active-numbers\/update/);
+  assert.deepEqual(seen[1], S.APP_KEY_POLICY.allow.filter((p) => p !== '/twilio/phone-numbers/active-numbers/update'));
+  assert.match(errors[0], /retiré de la clé : \/twilio\/phone-numbers\/active-numbers\/update/);
   // Toute autre erreur remonte sans nouvel essai.
   let n = 0;
   await assert.rejects(S.createRestrictedKey({ createKey: async () => { n += 1; throw new Error('boom'); } }, 'ACsub', 'X', {}), /boom/);
   assert.equal(n, 1);
 });
 
-test('twilioOpsFrom : la clé d’un sous-compte est créée avec les identifiants de ce sous-compte, pas ceux du compte principal', async () => {
+test('twilioOpsFrom : clé du sous-compte créée avec le client du compte principal (AccountSid = sous-compte) ; orpheline supprimée', async () => {
   const S = await import('../services/connectedApps.js');
   const seen = [];
-  const iamOf = (who) => ({ v1: {
-    newApiKey: { create: async (p) => { seen.push({ who, op: 'create', p }); return { sid: 'SKnew', secret: 'sec' }; } },
-    apiKey: (sid) => ({ remove: async () => { seen.push({ who, op: 'remove', sid }); } }),
-  } });
-  const main = {
-    iam: iamOf('main'),
-    api: { v2010: { accounts: (sid) => ({ fetch: async () => ({ sid, authToken: 'tok-sub' }) }) } },
-  };
-  const made = [];
-  const ops = S.twilioOpsFrom(main, 'ACmain', (sid, token) => { made.push([sid, token]); return { iam: iamOf(`sub:${sid}`) }; });
-  const k = await ops.createKey('ACsub', 'App (HARX)', { allow: ['/twilio/voice/calls/create'] });
-  assert.deepEqual(k, { sid: 'SKnew', secret: 'sec' });
-  assert.deepEqual(made, [['ACsub', 'tok-sub']]);
-  assert.equal(seen[0].who, 'sub:ACsub');
-  assert.equal(seen[0].p.accountSid, 'ACsub');
-  assert.equal(seen[0].p.keyType, 'restricted');
-  await ops.deleteKey('ACsub', 'SKnew');
-  assert.equal(seen[1].who, 'sub:ACsub');
-  // Compte principal : son propre client, sans lecture de jeton.
-  await ops.createKey('ACmain', 'X', { allow: [] });
-  assert.equal(seen[2].who, 'main');
-  assert.equal(made.length, 2); // createKey + deleteKey du sous-compte ; aucun pour le compte principal
-});
-
-test('twilioOpsFrom : clé créée puis droits refusés → la clé orpheline est supprimée avec le même client (sous-compte)', async () => {
-  const S = await import('../services/connectedApps.js');
-  const removed = [];
-  const sub = { iam: { v1: {
-    newApiKey: { create: async () => { throw new Error(`bad request when creating policy/assignment for key SK${'a'.repeat(32)}`); } },
-    apiKey: (sid) => ({ remove: async () => { removed.push(sid); } }),
+  let fail = false;
+  const main = { iam: { v1: {
+    newApiKey: { create: async (p) => { seen.push(['create', p]); if (fail) throw new Error(`bad request when creating policy/assignment for key SK${'a'.repeat(32)}`); return { sid: 'SKnew', secret: 'sec' }; } },
+    apiKey: (sid) => ({ remove: async () => { seen.push(['remove', sid]); } }),
   } } };
-  const main = { iam: { v1: {} }, api: { v2010: { accounts: () => ({ fetch: async () => ({ authToken: 't' }) }) } } };
-  const ops = S.twilioOpsFrom(main, 'ACmain', () => sub);
+  const ops = S.twilioOpsFrom(main, 'ACmain');
+  assert.deepEqual(await ops.createKey('ACsub', 'App (HARX)', S.APP_KEY_POLICY), { sid: 'SKnew', secret: 'sec' });
+  assert.equal(seen[0][1].accountSid, 'ACsub');
+  assert.equal(seen[0][1].keyType, 'restricted');
+  fail = true;
   await assert.rejects(ops.createKey('ACsub', 'X', { allow: [] }), /policy\/assignment/);
-  assert.deepEqual(removed, [`SK${'a'.repeat(32)}`]);
+  assert.deepEqual(seen.at(-1), ['remove', `SK${'a'.repeat(32)}`]);
 });
