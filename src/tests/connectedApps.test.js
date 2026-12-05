@@ -519,3 +519,15 @@ test('création : dossier cloné sans adresse dans le sous-compte → échec exp
   assert.ok(!env.twilio.calls.some((c) => c.op === 'moveNumber'));
   assert.ok(env.twilio.calls.some((c) => c.op === 'setAccountStatus' && c.status === 'closed'));
 });
+
+test('création : numéro avec dossier mais sans adresse (mobile UK) → dossier cloné transmis seul, aucune adresse cherchée', async () => {
+  const tw = fakeTwilio();
+  const fetchNumber = tw.ops.fetchNumber;
+  tw.ops.fetchNumber = async (...a) => ({ ...(await fetchNumber(...a)), addressSid: null });
+  tw.ops.listAddresses = async () => { throw new Error('ne doit pas être appelé'); };
+  const env = setup({ twilio: tw });
+  await env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
+  const move = env.twilio.calls.find((c) => c.op === 'moveNumber');
+  assert.deepEqual([move.addressSid ?? null, move.bundleSid], [null, 'BUsub']);
+  assert.ok(!env.twilio.calls.some((c) => c.op === 'createAddress'));
+});
