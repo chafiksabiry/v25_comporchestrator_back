@@ -1,118 +1,43 @@
 import mongoose from 'mongoose';
+import twilio from 'twilio';
 import { config } from '../config/env.js';
+import { TWILIO_READ_CONCURRENCY, debitMinutesClamped } from './minutesGrace.js';
 
 /**
- * Applications connectées (décision du fondateur du 04/12/2026, maquette maquette-dojoo/applications.html).
+ * Applications connectées (décision du fondateur du 04/12/2026, revue le 05/12/2026 : maquette maquette-dojoo/solde.html).
  *
- * Une application externe qui utilisait Twilio en direct (ex. Dojoo, pour l'entreprise cliente NIPUX EXPERTS) passe par HARX en
- * remplaçant seulement ses identifiants Twilio. HARX lui donne :
+ * Une application externe qui utilisait Twilio en direct (ex. Dojoo) passe par HARX en remplaçant seulement ses identifiants Twilio.
+ * HARX lui donne :
  *  - son propre SOUS-COMPTE Twilio, créé sous le compte principal HARX, nommé « <Entreprise> – <Application> » ;
- *  - UN numéro existant de l'entreprise (Twilio uniquement), déplacé dans ce sous-compte (adresse recréée dans le sous-compte, dossier
- *    réglementaire cloné avec l'API Bundle Clone, puis IncomingPhoneNumber mis à jour avec AccountSid / AddressSid / BundleSid) ;
- *  - une clé API RESTREINTE du sous-compte (voix + lecture / mise à jour de ses numéros ; ni achat de numéro, ni gestion du compte).
- * Le secret de la clé n'est rendu qu'UNE fois (création, nouveau secret) et n'est jamais enregistré.
+ *  - un ou plusieurs numéros de l'entreprise (Twilio uniquement, achetés par HARX), déplacés dans ce sous-compte (dossier réglementaire
+ *    cloné avec l'API Bundle Clone, ou adresse recréée pour un numéro sans dossier, puis IncomingPhoneNumber mis à jour) ;
+ *  - le SID et l'AUTH TOKEN du sous-compte (le token sert aussi à l'application à vérifier la signature des webhooks Twilio).
+ * Le token n'est rendu qu'à la création et au « Nouveau token », jamais enregistré ni journalisé.
  *
- * Facturation (décision du fondateur) : à part, chaque mois, consommation réelle = coût Twilio + 30 %, lue dans les Usage Records du
- * sous-compte ; une ligne de facture Stripe par application et par mois (idempotente : AppBillingPeriod). Le numéro reste facturé comme
- * numéro supplémentaire (abonnement de ligne existant, non modifié ici).
- * Plafond mensuel (`monthlyCapCents`, null = sans plafond) : au-delà, le sous-compte est suspendu (status 'suspended').
+ * Consommation : les appels (entrants et sortants) du sous-compte sont décomptés du solde de minutes HARX de l'entreprise, comme tout
+ * HARX : 1 minute entamée = 1 minute. Solde à 0 : le sous-compte est suspendu (appels sortants refusés, entrants « occupé ») ; il reprend
+ * dès que le solde redevient positif. Un appel en cours quand le solde atteint 0 va au bout : les minutes non couvertes deviennent une
+ * dette (`owedMinutes`), prise en premier à la recharge suivante ; l'application reste en pause tant qu'elle n'est pas payée.
+ * Alerte par e-mail à 30 minutes disponibles (une fois, réarmée au-dessus) et à la mise en pause. Pas de SMS.
+ * Numéros : seul HARX achète. Un numéro acheté par l'application dans son sous-compte est retiré aussitôt, journalisé, le titulaire prévenu.
  *
- * Tous les appels à Twilio et à Stripe passent par l'objet `deps` (injectable) : les tests les simulent entièrement.
+ * Tous les appels à Twilio, au solde et aux e-mails passent par l'objet `deps` (injectable) : les tests les simulent entièrement.
  */
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Constantes
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/** Marge HARX sur le coût opérateur (décision du fondateur : coût Twilio + 30 %). */
-export const MARKUP_PERCENT = 30;
+/** Seuil de l'alerte « solde bas » (minutes disponibles). */
+export const LOW_BALANCE_MINUTES = 30;
 
-/** Devise de facturation des applications connectées : toujours l'euro (décision du fondateur du 04/12/2026). */
-export const BILLING_CURRENCY = 'eur';
-
-/**
- * Taux fixe USD → EUR de HARX : celui des minutes (décision du fondateur du 04/12/2026), c'est-à-dire le même chiffre en dollars et
- * en euros (recharge de 30 min = 5 en € comme en $, BLOCK_PRICE_CENTS_BY_CURRENCY dans nomadOffers.js) : 1 $ = 1 €.
- */
-export const DEFAULT_USD_EUR_RATE = 1;
-
-/** Coût Twilio (millionièmes, devise Twilio) → millionièmes d'euro. USD : taux fixe ; EUR : tel quel ; autre devise : null (non facturé). */
-export function costMicrosInEur(costMicros, currency, rate = DEFAULT_USD_EUR_RATE) {
-  const c = String(currency || '').toLowerCase();
-  if (c === 'eur') return Math.round(Number(costMicros) || 0);
-  if (c === 'usd') return Math.round((Number(costMicros) || 0) * rate);
-  return null;
-}
-
-/**
- * Catégories des Usage Records facturées. Seul le total `calls` (appels entrants + sortants) est facturé : le numéro lui-même
- * (catégorie `phonenumbers`, débitée par Twilio au sous-compte après le déplacement) est déjà facturé au client comme numéro
- * supplémentaire (14,99 €) ; il est lu et conservé pour information, jamais refacturé (pas de double facturation).
- */
-export const BILLED_USAGE_CATEGORIES = Object.freeze(['calls']);
-export const READ_USAGE_CATEGORIES = Object.freeze(['calls', 'calls-inbound', 'calls-outbound', 'phonenumbers']);
-
-/**
- * Droits de la clé API restreinte (Policy de POST https://iam.twilio.com/v1/Keys, KeyType=restricted, format { allow: [...] } de
- * l'exemple « createRestrictedKey » de https://www.twilio.com/docs/iam/api-keys/key-resource-v1).
- * TESTÉS UN PAR UN contre l'API Twilio le 05/12/2026 (clé créée puis supprimée, sur un sous-compte de test créé avec les identifiants
- * du compte principal, puis fermé) :
- *  - acceptés : /twilio/voice/calls/{create,read,list,update}, /twilio/voice/recordings/{list,read},
- *    /twilio/phone-numbers/active-numbers/{list,read,update}, et la liste complète ci-dessous en une seule clé ;
- *  - REFUSÉS : /twilio/voice/calls-recordings/{list,read} (« bad request when creating policy/assignment », code 70002, alors qu'ils
- *    figurent dans le PDF « Voice Permissions ») ; « twilio/phone-numbers/… » SANS barre initiale (« assertion … is invalid »).
- *    Les enregistrements d'un appel restent lisibles par /twilio/voice/recordings/list (filtre CallSid).
- * Volontairement ABSENTS : active-numbers/create et /delete (achat, résiliation de numéro), available-numbers (recherche),
- * regulatory-compliance, iam (gestion des clés), comptes.
- */
-export const APP_KEY_POLICY = Object.freeze({
-  allow: Object.freeze([
-    '/twilio/voice/calls/create',
-    '/twilio/voice/calls/read',
-    '/twilio/voice/calls/list',
-    '/twilio/voice/calls/update',
-    '/twilio/voice/recordings/list',
-    '/twilio/voice/recordings/read',
-    '/twilio/phone-numbers/active-numbers/list',
-    '/twilio/phone-numbers/active-numbers/read',
-    '/twilio/phone-numbers/active-numbers/update',
-  ]),
-});
-
-/** Droit que Twilio déclare invalide (« assertion 'X' is invalid ») ; null sinon. */
-export function invalidAssertion(error) {
-  const m = String(error?.message || '').match(/assertion '([^']+)' is invalid/i);
-  return m ? m[1] : null;
-}
-
-/**
- * Création de la clé restreinte. Si Twilio déclare un droit invalide, la clé est recréée SANS ce droit (jamais avec un droit de plus) et
- * le retrait est journalisé en erreur, pour corriger APP_KEY_POLICY. Au plus 3 retraits ; toute autre erreur remonte telle quelle.
- */
-export async function createRestrictedKey(t, accountSid, friendlyName, log = console) {
-  let allow = [...APP_KEY_POLICY.allow];
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await t.createKey(accountSid, friendlyName, { allow });
-    } catch (e) {
-      const bad = invalidAssertion(e);
-      if (!bad || !allow.includes(bad) || attempt >= 3) throw e;
-      allow = allow.filter((p) => p !== bad);
-      log.error?.(`[applications] droit refusé par Twilio, retiré de la clé : ${bad}`);
-    }
-  }
-}
-
-/** SID de la clé créée sans ses droits, lu dans le message d'erreur Twilio ; null sinon. */
-export function orphanKeySid(error) {
-  const m = String(error?.message || '').match(/policy\/assignment for key (SK[0-9a-f]{32})/i);
-  return m ? m[1] : null;
-}
+/** Les appels terminés sont relus avec ce recouvrement avant le curseur (appel publié en retard chez Twilio) ; le débit est idempotent. */
+export const CALLS_OVERLAP_MS = 15 * 60 * 1000;
 
 /** Réglages voix / SMS HARX relevés sur le numéro avant son départ, rétablis à son retour dans le compte principal. */
 const VOICE_FIELDS = ['voiceUrl', 'voiceMethod', 'voiceFallbackUrl', 'voiceApplicationSid', 'statusCallback', 'smsUrl', 'smsMethod', 'smsApplicationSid'];
-
-const MONTHS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+const CLEARED_VOICE = { voiceUrl: '', voiceFallbackUrl: '', voiceApplicationSid: '', statusCallback: '', smsUrl: '', smsApplicationSid: '' };
+const NUMBER_FIELDS = ['phoneNumberId', 'phoneNumber', 'twilioNumberSid', 'mainAddressSid', 'mainBundleSid', 'subAddressSid', 'subBundleSid', 'harxVoiceSnapshot', 'pending'];
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Erreurs
@@ -135,73 +60,8 @@ const fail = (status, code, message, extra) => { throw new ConnectedAppError(sta
 /** Mois 'AAAA-MM' (UTC) d'une date. */
 export const monthKey = (date) => `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
 
-/** Mois précédent ('AAAA-MM', UTC). */
-export function previousMonthKey(date) {
-  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1));
-  return monthKey(d);
-}
-
-/** Libellé français d'un mois 'AAAA-MM' : « novembre 2026 ». */
-export function monthLabelFr(key) {
-  const [y, m] = String(key).split('-').map(Number);
-  return `${MONTHS_FR[(m || 1) - 1]} ${y}`;
-}
-
-/** Montant Twilio (chaîne ou nombre, en unités principales) → millionièmes entiers (évite les erreurs de virgule flottante). */
-export function toMicros(price) {
-  const n = Math.abs(Number(price));
-  return Number.isFinite(n) ? Math.round(n * 1e6) : 0;
-}
-
-/**
- * Montant facturé en centimes : coût opérateur + MARKUP_PERCENT %, arrondi au centime le plus proche (demi-centime vers le haut).
- * @param {number} costMicros coût Twilio en millionièmes d'unité
- */
-export function billedCentsFromCostMicros(costMicros, markupPercent = MARKUP_PERCENT) {
-  const micros = Math.max(0, Math.round(Number(costMicros) || 0));
-  // centimes = micros / 10 000 × (100 + marge) / 100 = micros × (100 + marge) / 1 000 000
-  return Math.round((micros * (100 + markupPercent)) / 1e6);
-}
-
-/**
- * Résumé d'une liste de Usage Records (format du SDK Twilio : category, usage, usageUnit, price, priceUnit).
- * `costMicros` et `currency` : coût et devise de Twilio, tels quels. `billedCents` : montant facturé EN EUROS (centimes), coût converti
- * au taux fixe (`usdEurRate`) puis + 30 % ; devise Twilio autre que USD ou EUR : `billedCents` = null (rien n'est facturé).
- * @returns {{ outboundMinutes, inboundMinutes, costMicros, numbersCostMicros, currency, usdEurRate, costEurMicros, billedCents, billedCurrency }}
- */
-export function summarizeUsage(records = [], { rate = DEFAULT_USD_EUR_RATE } = {}) {
-  const by = new Map();
-  for (const r of records || []) if (r && READ_USAGE_CATEGORIES.includes(r.category)) by.set(r.category, r);
-  const minutes = (cat) => Math.round(Number(by.get(cat)?.usage) || 0);
-  const costMicros = BILLED_USAGE_CATEGORIES.reduce((sum, cat) => sum + toMicros(by.get(cat)?.price), 0);
-  const currencyRow = BILLED_USAGE_CATEGORIES.map((c) => by.get(c)).find((r) => r?.priceUnit) || [...by.values()].find((r) => r?.priceUnit);
-  const currency = currencyRow?.priceUnit ? String(currencyRow.priceUnit).toLowerCase() : null;
-  // Aucune consommation : devise sans importance, 0 €.
-  const costEurMicros = costMicros === 0 ? 0 : costMicrosInEur(costMicros, currency, rate);
-  return {
-    outboundMinutes: minutes('calls-outbound'),
-    inboundMinutes: minutes('calls-inbound'),
-    costMicros,
-    numbersCostMicros: toMicros(by.get('phonenumbers')?.price),
-    currency,
-    usdEurRate: currency === 'usd' ? rate : null,
-    costEurMicros,
-    billedCents: costEurMicros === null ? null : billedCentsFromCostMicros(costEurMicros),
-    billedCurrency: BILLING_CURRENCY,
-  };
-}
-
-/** Plafond atteint ? null = sans plafond (jamais atteint). */
-export const capReached = (billedCents, capCents) => capCents !== null && capCents !== undefined && billedCents !== null && billedCents !== undefined
-  && Number(billedCents) >= Number(capCents);
-
-/** Plafond saisi : entier ≥ 0, ou null (sans plafond). */
-export function validateCap(value) {
-  if (value === null || value === undefined || value === '') return { ok: true, value: null };
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 0 || n > 100_000_000) return { ok: false, message: 'Le plafond doit être un montant positif (en centimes), ou vide pour « sans plafond ».' };
-  return { ok: true, value: n };
-}
+/** Minutes décomptées d'un appel : 1 minute entamée = 1 minute ; 0 seconde = rien. */
+export const billedMinutes = (seconds) => { const s = Number(seconds) || 0; return s > 0 ? Math.ceil(s / 60) : 0; };
 
 /** Nom saisi : 1 à 60 caractères visibles. */
 export function validateName(value) {
@@ -211,39 +71,101 @@ export function validateName(value) {
   return { ok: true, value: name };
 }
 
-/** Libellé de la ligne de facture (décision du fondateur). */
-export const invoiceDescription = (appName, month) => `Application ${appName} — consommation ${monthLabelFr(month)} (coût opérateur + 30 %)`;
-
 /** Nom du sous-compte Twilio : « <Entreprise> – <Application> » (64 caractères au plus). */
 export const subaccountName = (companyName, appName) => `${String(companyName || 'Entreprise').trim()} – ${appName}`.slice(0, 64);
 
-/** Vue renvoyée au portail : jamais de secret (il n'est pas enregistré), jamais les SID internes de restauration. */
-export function appView(app, usage = null) {
+const plain = (n) => {
+  const o = n && typeof n.toObject === 'function' ? n.toObject() : { ...n };
+  return Object.fromEntries(NUMBER_FIELDS.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
+};
+
+/**
+ * Numéros de l'application, avec leurs champs de rétablissement. Application d'avant le 05/12/2026 (un seul numéro, champs à la racine) :
+ * lue comme numbers[0].
+ */
+export function numbersOf(app) {
+  if (app?.numbers?.length) return app.numbers.map(plain);
+  if (app?.twilioNumberSid && app?.phoneNumberId) {
+    return [{
+      phoneNumberId: app.phoneNumberId, phoneNumber: app.phoneNumber, twilioNumberSid: app.twilioNumberSid,
+      mainAddressSid: app.mainAddressSid || null, mainBundleSid: app.mainBundleSid || null,
+      subAddressSid: app.subAddressSid || null, subBundleSid: app.subBundleSid || null, harxVoiceSnapshot: app.harxVoiceSnapshot,
+    }];
+  }
+  return [];
+}
+
+/** Vue renvoyée au portail : jamais de token (il n'est pas enregistré), jamais les SID internes de rétablissement, aucun montant. */
+export function appView(app, now = new Date()) {
+  const numbers = numbersOf(app).filter((n) => !n.pending)
+    .map((n) => ({ phoneNumberId: n.phoneNumberId ? String(n.phoneNumberId) : null, phoneNumber: n.phoneNumber, sms: false }));
+  const month = monthKey(now);
+  const u = app.usage && app.usage.month === month ? app.usage : null;
+  const reason = app.status === 'suspended' ? (app.suspendedReason === 'manual' ? 'manual' : 'balance') : null;
   return {
     id: String(app._id),
-    companyId: String(app.companyId),
     name: app.name,
-    accountSid: app.subaccountSid || null,
-    apiKeySid: app.apiKeySid || null,
-    phoneNumberId: app.phoneNumberId ? String(app.phoneNumberId) : null,
-    phoneNumber: app.phoneNumber,
     status: app.status,
-    suspendedReason: app.suspendedReason || null,
-    monthlyCapCents: app.monthlyCapCents ?? null,
+    suspendedReason: reason,
+    accountSid: app.subaccountSid || null,
+    numbers,
+    phoneNumber: numbers[0]?.phoneNumber || null,
+    owedMinutes: Number(app.owedMinutes) || 0,
+    usage: { month, minutes: Number(u?.minutes) || 0, calls: Number(u?.calls) || 0 },
     createdAt: app.createdAt || null,
-    usage: usage || null,
   };
 }
 
+/** E-mails au titulaire (texte court, français, « HARX »). */
+export function appEmail(kind, v) {
+  const sign = "L'équipe HARX";
+  if (kind === 'low_balance') {
+    return {
+      subject: `HARX – plus que ${v.available} minutes pour l'application ${v.name}`,
+      text: `Bonjour,\n\nIl reste ${v.available} minutes sur le solde HARX de votre entreprise. L'application « ${v.name} » se mettra en pause quand le solde sera épuisé.\n\nRechargez votre solde depuis votre espace HARX.\n\n${sign}`,
+    };
+  }
+  if (kind === 'paused') {
+    const debt = v.owed > 0 ? `\n\n${v.owed} minute${v.owed > 1 ? 's' : ''} consommée${v.owed > 1 ? 's' : ''} au-delà du solde ser${v.owed > 1 ? 'ont prises' : 'a prise'} en premier sur la prochaine recharge.` : '';
+    return {
+      subject: `HARX – l'application ${v.name} est en pause`,
+      text: `Bonjour,\n\nLe solde de minutes HARX de votre entreprise est épuisé : l'application « ${v.name} » est en pause. Ses appels entrants et sortants sont refusés.${debt}\n\nElle reprendra d'elle-même dès que vous aurez rechargé votre solde depuis votre espace HARX.\n\n${sign}`,
+    };
+  }
+  if (kind === 'number_removed') {
+    return {
+      subject: `HARX – numéro retiré de l'application ${v.name}`,
+      text: `Bonjour,\n\nLe numéro ${v.phoneNumber} a été acheté directement par l'application « ${v.name} ». Seul HARX achète les numéros : celui-ci a été retiré aussitôt.\n\nPour ajouter un numéro à l'application, achetez-le dans HARX puis attribuez-le à l'application.\n\n${sign}`,
+    };
+  }
+  throw new Error(`e-mail inconnu : ${kind}`);
+}
+
+const escapeHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+/** HTML de l'e-mail : texte à 16 px (jamais sous 14 px). */
+export const emailHtml = (text) => `<div style="font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.5;color:#1e293b;">${
+  text.split(/\n{2,}/).map((p) => `<p style="margin:0 0 14px;font-size:16px;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`).join('')}</div>`;
+
+/** Exécute `fn` sur chaque élément, au plus `limit` à la fois. */
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => { while (next < items.length) { const i = next; next += 1; out[i] = await fn(items[i], i); } };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return out;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
-// Opérations Twilio (compte principal HARX ; les ressources du sous-compte sont atteintes avec les identifiants du compte principal)
+// Opérations Twilio (compte principal HARX ; les ressources du sous-compte sont atteintes avec les identifiants du compte principal,
+// sauf la rotation du token, faite AU NOM du sous-compte)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /**
  * @param {object} client client Twilio du compte principal (phoneNumberService.twilioClient)
  * @param {string} mainAccountSid
+ * @param {{ clientFor?: (sid: string, token: string) => object }} [opts] client Twilio authentifié comme un compte (rotation du token)
  */
-export function twilioOpsFrom(client, mainAccountSid) {
+export function twilioOpsFrom(client, mainAccountSid, { clientFor = (sid, token) => twilio(sid, token) } = {}) {
   const acct = (sid) => client.api.v2010.accounts(sid);
   return {
     mainAccountSid,
@@ -251,15 +173,21 @@ export function twilioOpsFrom(client, mainAccountSid) {
     createSubaccount: async (friendlyName) => { const a = await client.api.v2010.accounts.create({ friendlyName }); return { sid: a.sid }; },
     // status : 'active' | 'suspended' | 'closed' (fermeture définitive).
     setAccountStatus: async (accountSid, status) => { await acct(accountSid).update({ status }); },
+    // GET /2010-04-01/Accounts/{sub} avec les identifiants du compte principal : la réponse porte l'Auth Token du sous-compte.
+    fetchAuthToken: async (accountSid) => (await acct(accountSid).fetch()).authToken,
+    // Rotation (API Accounts v1, AU NOM du sous-compte) : POST /v1/AuthTokens/Secondary puis POST /v1/AuthTokens/Promote (le token
+    // secondaire devient le principal, l'ancien cesse aussitôt de fonctionner).
+    rotateAuthToken: async (accountSid, currentToken) => {
+      const sub = clientFor(accountSid, currentToken);
+      await sub.accounts.v1.secondaryAuthToken().create();
+      await sub.accounts.v1.authTokenPromotion().update();
+    },
     fetchNumber: async (accountSid, pnSid) => acct(accountSid).incomingPhoneNumbers(pnSid).fetch(),
     fetchAddress: async (accountSid, addressSid) => acct(accountSid).addresses(addressSid).fetch(),
     createAddress: async (accountSid, fields) => { const a = await acct(accountSid).addresses.create(fields); return { sid: a.sid }; },
     // GET /2010-04-01/Accounts/{sub}/Addresses : adresses du sous-compte (celle créée par le clone du dossier réglementaire).
-    listAddresses: async (accountSid) => (await acct(accountSid).addresses.list({ limit: 20 })).map((a) => ({ sid: a.sid })),
-    // POST https://numbers.twilio.com/v2/RegulatoryCompliance/Bundles/{BundleSid}/Clones (TargetAccountSid). Le clone est créé
-    // « twilio-approved » d'après la documentation (clones-resource).
-    // NON VÉRIFIÉ : que `bundle_sid` de la réponse soit bien le SID du NOUVEAU dossier dans le sous-compte (l'exemple de la
-    // documentation renvoie le même SID que la source).
+    listAddresses: async (accountSid) => (await acct(accountSid).addresses.list({ limit: 50 })).map((a) => ({ sid: a.sid })),
+    // POST https://numbers.twilio.com/v2/RegulatoryCompliance/Bundles/{BundleSid}/Clones (TargetAccountSid).
     cloneBundle: async (bundleSid, targetAccountSid, friendlyName) => {
       const c = await client.numbers.v2.bundleClone(bundleSid).create({ targetAccountSid, moveToDraft: false, ...(friendlyName ? { friendlyName: friendlyName.slice(0, 64) } : {}) });
       return { sid: c.bundleSid, status: c.status };
@@ -270,51 +198,41 @@ export function twilioOpsFrom(client, mainAccountSid) {
       await acct(fromAccountSid).incomingPhoneNumbers(pnSid).update({ accountSid: toAccountSid, ...(addressSid ? { addressSid } : {}), ...(bundleSid ? { bundleSid } : {}) });
     },
     updateNumber: async (accountSid, pnSid, fields) => { await acct(accountSid).incomingPhoneNumbers(pnSid).update(fields); },
-    // POST https://iam.twilio.com/v1/Keys (AccountSid, FriendlyName, KeyType=restricted, Policy). Le secret n'est rendu qu'ici.
-    // Identifiants du compte principal, AccountSid = sous-compte : testé avec succès contre Twilio le 05/12/2026.
-    createKey: async (accountSid, friendlyName, policy) => {
-      const c = client;
-      try {
-        const k = await c.iam.v1.newApiKey.create({ accountSid, friendlyName: friendlyName.slice(0, 64), keyType: 'restricted', policy });
-        return { sid: k.sid, secret: k.secret };
-      } catch (e) {
-        // Twilio peut créer la clé puis refuser ses droits (« … policy/assignment for key SK… ») : la clé orpheline est supprimée.
-        const orphan = orphanKeySid(e);
-        if (orphan) await c.iam.v1.apiKey(orphan).remove().catch(() => {});
-        throw e;
-      }
-    },
-    // DELETE https://iam.twilio.com/v1/Keys/{sid} (identifiants du compte principal : clés de test d'un sous-compte supprimées ainsi
-    // avec succès le 05/12/2026) ; repli sur DELETE /2010-04-01/Accounts/{sub}/Keys/{sid}.
+    // Numéros présents dans le sous-compte (garde : seul HARX achète).
+    listNumbers: async (accountSid) => (await acct(accountSid).incomingPhoneNumbers.list({ limit: 200 })).map((n) => ({ sid: n.sid, phoneNumber: n.phoneNumber })),
+    // DELETE /2010-04-01/Accounts/{sub}/IncomingPhoneNumbers/{sid} : numéro libéré (plus facturé).
+    releaseNumber: async (accountSid, pnSid) => { await acct(accountSid).incomingPhoneNumbers(pnSid).remove(); },
+    // Appels terminés du sous-compte depuis `endTimeAfter` (GET /2010-04-01/Accounts/{sub}/Calls?Status=completed&EndTime>=…).
+    listCalls: async (accountSid, { endTimeAfter }) => (await acct(accountSid).calls.list({ status: 'completed', endTimeAfter, limit: 1000 }))
+      .map((c) => ({ sid: c.sid, status: c.status, duration: c.duration, endTime: c.endTime, direction: c.direction })),
+    // Anciennes clés restreintes (applications créées avant le 05/12/2026) : supprimées au « Nouveau token » et à la suppression.
     deleteKey: async (accountSid, keySid) => {
       try { await client.iam.v1.apiKey(keySid).remove(); } catch (e) {
         if (e?.status === 404 || e?.status === 403 || e?.status === 401) await acct(accountSid).keys(keySid).remove();
         else throw e;
       }
     },
-    // GET /2010-04-01/Accounts/{sub}/Usage/Records/ThisMonth|LastMonth (identifiants du compte principal).
-    usage: async (accountSid, period = 'this') => {
-      const list = acct(accountSid).usage.records[period === 'last' ? 'lastMonth' : 'thisMonth'];
-      return list.list({ limit: 1000 });
-    },
   };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// Dépendances par défaut (base MongoDB, Twilio, Stripe)
+// Dépendances par défaut (base MongoDB, Twilio, solde de minutes, e-mails)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 export function defaultDeps() {
+  const userEmail = async (userId) => {
+    if (!userId || !mongoose.Types.ObjectId.isValid(String(userId))) return null;
+    const u = await mongoose.connection.db.collection('users').findOne({ _id: new mongoose.Types.ObjectId(String(userId)) }, { projection: { email: 1 } });
+    return u?.email || null;
+  };
   return {
     twilio: async () => {
       const { phoneNumberService } = await import('./phoneNumberService.js');
       return twilioOpsFrom(phoneNumberService.twilioClient, config.twilioAccountSid);
     },
     models: async () => {
-      const [{ ConnectedApp }, { AppBillingPeriod }, { PhoneNumber }] = await Promise.all([
-        import('../models/ConnectedApp.js'), import('../models/AppBillingPeriod.js'), import('../models/PhoneNumber.js'),
-      ]);
-      return { ConnectedApp, AppBillingPeriod, PhoneNumber };
+      const [{ ConnectedApp }, { PhoneNumber }] = await Promise.all([import('../models/ConnectedApp.js'), import('../models/PhoneNumber.js')]);
+      return { ConnectedApp, PhoneNumber };
     },
     companyName: async (companyId) => {
       try {
@@ -322,21 +240,32 @@ export function defaultDeps() {
         return c?.name || '';
       } catch { return ''; }
     },
-    // Abonnement d'offre ACTIF (Stripe) de l'entreprise : client et abonnement sur lequel la consommation est ajoutée.
-    billingTarget: async (companyId) => {
-      const { Subscription } = await import('../models/Subscription.js');
-      const sub = await Subscription.findOne({
-        companyId: String(companyId), provider: 'stripe', status: { $in: ['active', 'trialing'] },
-        stripeCustomerId: { $exists: true, $nin: [null, '', 'paypal'] },
-      }).sort({ updatedAt: -1 }).lean();
-      return sub ? { customerId: sub.stripeCustomerId, subscriptionId: sub.stripeSubscriptionId || null } : null;
+    // Solde de minutes HARX de l'entreprise : disponible = minutes − réserve des appels en cours, jamais < 0.
+    wallet: {
+      available: async (companyId) => {
+        const { default: MinutesCompany } = await import('../models/MinutesCompany.js');
+        const w = await MinutesCompany.findOne({ companyId: new mongoose.Types.ObjectId(String(companyId)) }).lean();
+        return Math.max(0, (Number(w?.minutes) || 0) - (Number(w?.reservedCredits) || 0));
+      },
+      debit: (args) => debitMinutesClamped({ ...args, companyId: new mongoose.Types.ObjectId(String(args.companyId)) }),
     },
-    stripe: async () => {
-      const { stripeService } = await import('./stripeService.js');
-      return { customerCurrency: stripeService.getCustomerCurrency, createInvoiceItem: stripeService.createAppUsageInvoiceItem };
+    // Titulaire prévenu : celui qui a créé l'application, sinon le titulaire de l'entreprise.
+    ownerEmail: async (app) => {
+      try {
+        const byCreator = await userEmail(app.createdBy);
+        if (byCreator) return byCreator;
+        const c = await mongoose.connection.db.collection('companies').findOne({ _id: new mongoose.Types.ObjectId(String(app.companyId)) }, { projection: { userId: 1 } });
+        return await userEmail(c?.userId);
+      } catch { return null; }
     },
+    sendEmail: async ({ to, subject, text }) => {
+      const { isEmailConfigured, sendMail, senderEmail } = await import('./emailService.js');
+      if (!isEmailConfigured()) { console.warn('[applications] e-mail non envoyé : envoi d’e-mails non configuré'); return false; }
+      await sendMail({ sender: { email: senderEmail(), name: 'HARX' }, to: [{ email: to }], subject, htmlContent: emailHtml(text), textContent: text });
+      return true;
+    },
+    concurrency: Number(process.env.TWILIO_READ_CONCURRENCY) || TWILIO_READ_CONCURRENCY,
     now: () => new Date(),
-    usdEurRate: () => DEFAULT_USD_EUR_RATE,
     log: console,
   };
 }
@@ -351,6 +280,8 @@ export function createConnectedAppsService(overrides = {}) {
   const tw = () => deps.twilio();
   const log = deps.log || console;
   const oid = (v) => (mongoose.Types.ObjectId.isValid(String(v)) ? new mongoose.Types.ObjectId(String(v)) : null);
+  let owedSeq = 0; // clés de paiement de la dette uniques même à la même milliseconde
+  const available = async (companyId) => Math.max(0, Number(await deps.wallet.available(String(companyId))) || 0);
 
   async function loadApp(companyId, appId) {
     const { ConnectedApp } = await models();
@@ -360,35 +291,37 @@ export function createConnectedAppsService(overrides = {}) {
     return app;
   }
 
-  async function readUsage(app, period = 'this') {
-    if (!app.subaccountSid) return null;
+  /** Écrit la liste des numéros (et le premier numéro dans les anciens champs, pour compatibilité). */
+  function setNumbers(app, list) {
+    app.numbers = list.map(plain);
+    const first = list.find((n) => !n.pending) || list[0];
+    if (first) { app.phoneNumberId = first.phoneNumberId; app.phoneNumber = first.phoneNumber; }
+  }
+
+  /** E-mail au titulaire : jamais bloquant. */
+  async function notify(app, kind, vars) {
     try {
-      const t = await tw();
-      const s = summarizeUsage(await t.usage(app.subaccountSid, period), { rate: deps.usdEurRate() });
-      return { month: period === 'last' ? previousMonthKey(deps.now()) : monthKey(deps.now()), ...s };
+      const to = await deps.ownerEmail(app);
+      if (!to) { log.warn?.(`[applications] e-mail « ${kind} » non envoyé (${app._id}) : adresse du titulaire introuvable`); return false; }
+      const m = appEmail(kind, { name: app.name, ...vars });
+      return Boolean(await deps.sendEmail({ to, subject: m.subject, text: m.text, kind, appId: String(app._id) }));
     } catch (e) {
-      log.warn?.(`[applications] consommation illisible (${app._id}) : ${e?.message || e}`);
-      return null;
+      log.warn?.(`[applications] e-mail « ${kind} » non envoyé (${app._id}) : ${e?.message || e}`);
+      return false;
     }
   }
 
-  /** Liste des applications de l'entreprise avec la consommation du mois en cours et l'estimation facturée. */
+  /** Liste des applications de l'entreprise et solde de minutes disponible. */
   async function list(companyId) {
     const { ConnectedApp } = await models();
     const apps = await ConnectedApp.find({ companyId: oid(companyId), status: { $in: ['active', 'suspended'] } }).sort({ createdAt: 1 });
-    const out = [];
-    for (const app of apps) out.push(appView(app, await readUsage(app, 'this')));
-    return out;
+    const now = deps.now();
+    return { apps: apps.map((a) => appView(a, now)), balanceMinutes: await available(companyId) };
   }
 
-  /**
-   * Création : sous-compte → adresse → clone du dossier → déplacement du numéro → clé restreinte. Le secret est rendu ici, une fois.
-   * Échec en cours de route : retour en arrière au mieux (numéro rendu au compte principal, sous-compte fermé, numéro libéré pour HARX).
-   */
-  async function create({ companyId, name, phoneNumberId, createdBy }) {
-    const checkedName = validateName(name);
-    if (!checkedName.ok) fail(400, 'APP_NAME_INVALID', checkedName.message);
-    const { ConnectedApp, PhoneNumber } = await models();
+  /** Ligne HARX attribuable : de l'entreprise, Twilio, libre, active. */
+  async function checkLine(companyId, phoneNumberId) {
+    const { PhoneNumber } = await models();
     const lineId = oid(phoneNumberId);
     const line = lineId ? await PhoneNumber.findOne({ _id: lineId, companyId: oid(companyId) }).lean() : null;
     if (!line) fail(404, 'NUMBER_NOT_FOUND', 'Numéro introuvable dans votre entreprise.');
@@ -397,77 +330,131 @@ export function createConnectedAppsService(overrides = {}) {
     }
     if (line.connectedAppId) fail(409, 'NUMBER_ALREADY_CONNECTED', 'Ce numéro est déjà attribué à une application.');
     if (line.status !== 'active') fail(409, 'NUMBER_NOT_ACTIVE', "Ce numéro n'est pas actif : il ne peut pas être attribué à une application.");
+    return line;
+  }
 
-    const app = await ConnectedApp.create({
-      companyId: oid(companyId), name: checkedName.value, phoneNumberId: line._id, phoneNumber: line.phoneNumber,
-      status: 'pending', monthlyCapCents: null, createdBy: createdBy ? String(createdBy) : null, twilioNumberSid: line.twilioId,
-    });
-    // Prise atomique du numéro : deux créations simultanées ne peuvent pas prendre le même numéro.
-    const claimed = await PhoneNumber.findOneAndUpdate(
+  /** Prise atomique de la ligne : deux attributions simultanées ne peuvent pas prendre le même numéro. */
+  async function claimLine(companyId, line, appId) {
+    const { PhoneNumber } = await models();
+    return PhoneNumber.findOneAndUpdate(
       { _id: line._id, companyId: oid(companyId), connectedAppId: null, status: 'active' },
-      { $set: { connectedAppId: app._id, connectedAppPreviousStatus: line.status, status: 'connected_app' } },
+      { $set: { connectedAppId: appId, connectedAppPreviousStatus: line.status, status: 'connected_app' } },
       { new: true },
     );
-    if (!claimed) {
+  }
+
+  async function releaseLine(phoneNumberId, appId, fallbackStatus = 'active') {
+    const { PhoneNumber } = await models();
+    const row = await PhoneNumber.findOne({ _id: phoneNumberId, connectedAppId: appId }).lean();
+    await PhoneNumber.updateOne(
+      { _id: phoneNumberId, connectedAppId: appId },
+      { $set: { connectedAppId: null, status: row?.connectedAppPreviousStatus || fallbackStatus }, $unset: { connectedAppPreviousStatus: 1 } },
+    );
+  }
+
+  /**
+   * Prépare le numéro pour le sous-compte (rien n'est déplacé ici) : réglages HARX relevés, dossier réglementaire cloné dans le
+   * sous-compte (ou repris s'il l'a déjà été pour un autre numéro de l'application), ou adresse recréée pour un numéro sans dossier.
+   */
+  async function prepareNumber(t, sub, line, label, existing) {
+    const number = await t.fetchNumber(t.mainAccountSid, line.twilioId);
+    const entry = {
+      phoneNumberId: line._id, phoneNumber: line.phoneNumber, twilioNumberSid: line.twilioId,
+      mainAddressSid: number?.addressSid || null, mainBundleSid: number?.bundleSid || null, subAddressSid: null, subBundleSid: null,
+      harxVoiceSnapshot: Object.fromEntries(VOICE_FIELDS.map((f) => [f, number?.[f] ?? ''])),
+    };
+    if (entry.mainBundleSid) {
+      const same = existing.find((n) => n.mainBundleSid === entry.mainBundleSid && n.subBundleSid && (!entry.mainAddressSid || n.subAddressSid));
+      if (same) {
+        entry.subBundleSid = same.subBundleSid;
+        entry.subAddressSid = entry.mainAddressSid ? same.subAddressSid : null;
+        return entry;
+      }
+      // Le clone crée lui-même, dans le sous-compte, l'adresse rattachée au dossier : c'est elle qu'il faut donner au transfert (une
+      // adresse recréée à côté est refusée : « Address not contained in bundle », recette 05/12/2026). Plusieurs dossiers dans le même
+      // sous-compte : l'adresse retenue est celle apparue avec ce clone.
+      const before = entry.mainAddressSid && existing.length ? new Set((await t.listAddresses(sub)).map((a) => a.sid)) : new Set();
+      const clone = await t.cloneBundle(entry.mainBundleSid, sub, `${label} – ${line.phoneNumber}`);
+      entry.subBundleSid = clone.sid;
+      // Numéro sans adresse exigée (mobile UK : dossier sans adresse) : seul le dossier est transmis.
+      if (entry.mainAddressSid) {
+        const added = (await t.listAddresses(sub)).filter((a) => !before.has(a.sid));
+        if (!added.length) throw new Error('adresse du dossier cloné introuvable dans le sous-compte');
+        entry.subAddressSid = added[0].sid;
+      }
+    } else if (entry.mainAddressSid) {
+      const same = existing.find((n) => !n.mainBundleSid && n.mainAddressSid === entry.mainAddressSid && n.subAddressSid);
+      if (same) { entry.subAddressSid = same.subAddressSid; return entry; }
+      // Sans dossier réglementaire (numéro US par exemple) : l'adresse du numéro est recréée dans le sous-compte.
+      const a = await t.fetchAddress(t.mainAccountSid, entry.mainAddressSid);
+      const created = await t.createAddress(sub, {
+        customerName: a.customerName, street: a.street, ...(a.streetSecondary ? { streetSecondary: a.streetSecondary } : {}),
+        city: a.city, region: a.region, postalCode: a.postalCode, isoCountry: a.isoCountry,
+        friendlyName: (a.friendlyName || `Adresse ${label}`).slice(0, 64),
+      });
+      entry.subAddressSid = created.sid;
+    }
+    return entry;
+  }
+
+  /** Déplacement dans le sous-compte, puis retrait des réglages voix / SMS de HARX : l'application branche elle-même son webhook. */
+  async function moveIn(t, sub, entry, appId) {
+    await t.moveNumber({ fromAccountSid: t.mainAccountSid, pnSid: entry.twilioNumberSid, toAccountSid: sub, addressSid: entry.subAddressSid, bundleSid: entry.subBundleSid });
+    try { await t.updateNumber(sub, entry.twilioNumberSid, CLEARED_VOICE); } catch (e) {
+      log.warn?.(`[applications] réglages HARX non retirés du numéro déplacé (${appId}) : ${e?.message || e}`);
+    }
+  }
+
+  /** Retour au compte principal (adresse et dossier d'origine), réglages HARX rétablis. Lève si le numéro n'a pas pu être rendu. */
+  async function moveBack(t, sub, entry, appId) {
+    await t.moveNumber({ fromAccountSid: sub, pnSid: entry.twilioNumberSid, toAccountSid: t.mainAccountSid, addressSid: entry.mainAddressSid, bundleSid: entry.mainBundleSid });
+    if (entry.harxVoiceSnapshot) {
+      try { await t.updateNumber(t.mainAccountSid, entry.twilioNumberSid, entry.harxVoiceSnapshot); } catch (e) {
+        log.error?.(`[applications] réglages HARX non rétablis sur le numéro ${entry.phoneNumber} (${appId}) : ${e?.message || e}`);
+      }
+    }
+  }
+
+  /**
+   * Création : sous-compte → dossier / adresse → déplacement du numéro → lecture de l'Auth Token du sous-compte (rendu ici, une fois).
+   * Échec en cours de route : retour en arrière au mieux (numéro rendu au compte principal, sous-compte fermé, numéro libéré pour HARX).
+   */
+  async function create({ companyId, name, phoneNumberId, createdBy }) {
+    const checkedName = validateName(name);
+    if (!checkedName.ok) fail(400, 'APP_NAME_INVALID', checkedName.message);
+    const { ConnectedApp } = await models();
+    const line = await checkLine(companyId, phoneNumberId);
+    const now = deps.now();
+    const app = await ConnectedApp.create({
+      companyId: oid(companyId), name: checkedName.value, phoneNumberId: line._id, phoneNumber: line.phoneNumber, numbers: [],
+      status: 'pending', createdBy: createdBy ? String(createdBy) : null, owedMinutes: 0, usage: { month: monthKey(now), minutes: 0, calls: 0 },
+    });
+    if (!(await claimLine(companyId, line, app._id))) {
       await ConnectedApp.deleteOne({ _id: app._id });
       fail(409, 'NUMBER_ALREADY_CONNECTED', 'Ce numéro est déjà attribué à une application.');
     }
 
     const t = await tw();
-    const main = t.mainAccountSid;
-    const done = { subaccount: null, moved: false, keySid: null };
+    const done = { subaccount: null, moved: null };
     try {
       const companyName = await deps.companyName(companyId);
-      // 1. Sous-compte
       const sub = await t.createSubaccount(subaccountName(companyName, checkedName.value));
       done.subaccount = sub.sid;
       app.subaccountSid = sub.sid;
       await app.save();
-      // 2. Adresse et dossier réglementaire du numéro (lus chez Twilio).
-      const number = await t.fetchNumber(main, line.twilioId);
-      app.mainAddressSid = number?.addressSid || null;
-      app.mainBundleSid = number?.bundleSid || null;
-      app.harxVoiceSnapshot = Object.fromEntries(VOICE_FIELDS.map((f) => [f, number?.[f] ?? '']));
-      if (app.mainBundleSid) {
-        // 3. Dossier réglementaire cloné dans le sous-compte. Le clone crée lui-même, dans le sous-compte, l'adresse rattachée au dossier :
-        // c'est elle qu'il faut donner au transfert. Une adresse recréée à côté est refusée par Twilio (« Address [AD…] not contained in
-        // bundle », numéro FR, recette 05/12/2026 ; constaté chez Twilio : chaque sous-compte en échec contenait l'adresse recréée ET celle
-        // du clone).
-        const clone = await t.cloneBundle(app.mainBundleSid, sub.sid, `${checkedName.value} – ${line.phoneNumber}`);
-        app.subBundleSid = clone.sid;
-        // Numéro sans adresse exigée (mobile UK : dossier sans adresse) : seul le dossier est transmis.
-        if (app.mainAddressSid) {
-          const addresses = await t.listAddresses(sub.sid);
-          if (!addresses.length) throw new Error('adresse du dossier cloné introuvable dans le sous-compte');
-          app.subAddressSid = addresses[0].sid;
-        }
-      } else if (app.mainAddressSid) {
-        // Sans dossier réglementaire (numéro US par exemple) : l'adresse du numéro est recréée dans le sous-compte.
-        const a = await t.fetchAddress(main, app.mainAddressSid);
-        const created = await t.createAddress(sub.sid, {
-          customerName: a.customerName, street: a.street, ...(a.streetSecondary ? { streetSecondary: a.streetSecondary } : {}),
-          city: a.city, region: a.region, postalCode: a.postalCode, isoCountry: a.isoCountry,
-          friendlyName: (a.friendlyName || `Adresse ${checkedName.value}`).slice(0, 64),
-        });
-        app.subAddressSid = created.sid;
-      }
+      const entry = await prepareNumber(t, sub.sid, line, checkedName.value, []);
+      setNumbers(app, [{ ...entry, pending: true }]);
       await app.save();
-      // 4. Déplacement du numéro, puis retrait des réglages voix / SMS de HARX : l'application branche elle-même son webhook.
-      await t.moveNumber({ fromAccountSid: main, pnSid: line.twilioId, toAccountSid: sub.sid, addressSid: app.subAddressSid, bundleSid: app.subBundleSid });
-      done.moved = true;
-      try {
-        await t.updateNumber(sub.sid, line.twilioId, { voiceUrl: '', voiceFallbackUrl: '', voiceApplicationSid: '', statusCallback: '', smsUrl: '', smsApplicationSid: '' });
-      } catch (e) {
-        log.warn?.(`[applications] réglages HARX non retirés du numéro déplacé (${app._id}) : ${e?.message || e}`);
-      }
-      // 5. Clé restreinte (secret rendu une seule fois, jamais enregistré).
-      const key = await createRestrictedKey(t, sub.sid, `${checkedName.value} (HARX)`, log);
-      done.keySid = key.sid;
-      app.apiKeySid = key.sid;
+      await moveIn(t, sub.sid, entry, app._id);
+      done.moved = entry;
+      const authToken = await t.fetchAuthToken(sub.sid);
+      if (!authToken) throw new Error('Auth Token du sous-compte illisible');
+      setNumbers(app, [{ ...entry, pending: false }]);
       app.status = 'active';
+      app.usageCursor = deps.now();
       await app.save();
       log.log?.(`[applications] application créée (${app._id}) pour l'entreprise ${companyId}.`);
-      return { app: appView(app), apiKeySecret: key.secret };
+      return { app: appView(app, deps.now()), authToken };
     } catch (error) {
       log.error?.(`[applications] création échouée (${app._id}) : ${error?.message || error}`);
       await rollbackCreate({ t, app, line, done });
@@ -478,39 +465,82 @@ export function createConnectedAppsService(overrides = {}) {
   }
 
   async function rollbackCreate({ t, app, line, done }) {
-    const { ConnectedApp, PhoneNumber } = await models();
+    const { ConnectedApp } = await models();
     try {
-      if (done.keySid) await t.deleteKey(done.subaccount, done.keySid);
-      if (done.moved) {
-        await t.moveNumber({ fromAccountSid: done.subaccount, pnSid: line.twilioId, toAccountSid: t.mainAccountSid, addressSid: app.mainAddressSid, bundleSid: app.mainBundleSid });
-        if (app.harxVoiceSnapshot) await t.updateNumber(t.mainAccountSid, line.twilioId, app.harxVoiceSnapshot);
-      }
+      if (done.moved) await moveBack(t, done.subaccount, done.moved, app._id);
       if (done.subaccount) await t.setAccountStatus(done.subaccount, 'closed');
     } catch (e) {
       log.error?.(`[applications] retour en arrière incomplet (${app._id}) : ${e?.message || e}`);
     }
-    await PhoneNumber.updateOne({ _id: line._id, connectedAppId: app._id }, { $set: { connectedAppId: null, status: line.status }, $unset: { connectedAppPreviousStatus: 1 } });
-    await ConnectedApp.updateOne({ _id: app._id }, { $set: { status: 'closed', closedAt: deps.now(), apiKeySid: null } });
+    await releaseLine(line._id, app._id, line.status);
+    await ConnectedApp.updateOne({ _id: app._id }, { $set: { status: 'closed', closedAt: deps.now() } });
   }
 
-  /** Nouveau secret : nouvelle clé créée PUIS ancienne supprimée (l'ancien secret cesse aussitôt de fonctionner). */
+  /** Ajout d'un numéro déjà acheté par l'entreprise : même logique que la création (dossier, déplacement), retour en arrière si échec. */
+  async function addNumber(companyId, appId, phoneNumberId) {
+    const app = await loadApp(companyId, appId);
+    const line = await checkLine(companyId, phoneNumberId);
+    if (!(await claimLine(companyId, line, app._id))) fail(409, 'NUMBER_ALREADY_CONNECTED', 'Ce numéro est déjà attribué à une application.');
+    const t = await tw();
+    const sub = app.subaccountSid;
+    const existing = numbersOf(app);
+    let entry = null;
+    let moved = false;
+    try {
+      entry = await prepareNumber(t, sub, line, app.name, existing);
+      // Enregistré AVANT le déplacement : la garde des numéros ne le prend jamais pour un numéro acheté par l'application.
+      setNumbers(app, [...existing, { ...entry, pending: true }]);
+      await app.save();
+      await moveIn(t, sub, entry, app._id);
+      moved = true;
+      setNumbers(app, [...existing, { ...entry, pending: false }]);
+      await app.save();
+      log.log?.(`[applications] numéro ${line.phoneNumber} ajouté à l'application ${app._id}.`);
+      return { app: appView(app, deps.now()) };
+    } catch (error) {
+      log.error?.(`[applications] ajout du numéro échoué (${app._id}) : ${error?.message || error}`);
+      if (moved) {
+        try { await moveBack(t, sub, entry, app._id); } catch (e) {
+          log.error?.(`[applications] numéro ${line.phoneNumber} non rendu après l'échec (${app._id}) : ${e?.message || e}`);
+          fail(502, 'APP_NUMBER_ADD_FAILED', "L'ajout du numéro a échoué chez l'opérateur. Réessayez dans quelques minutes.", { twilioCode: error?.code || null });
+        }
+      }
+      setNumbers(app, existing);
+      await app.save();
+      await releaseLine(line._id, app._id, line.status);
+      fail(502, 'APP_NUMBER_ADD_FAILED', "L'ajout du numéro a échoué chez l'opérateur. Rien n'a été modifié : réessayez dans quelques minutes.", { twilioCode: error?.code || null });
+    }
+    return null;
+  }
+
+  /**
+   * « Nouveau token » : rotation de l'Auth Token du sous-compte (token secondaire créé puis promu, au nom du sous-compte), puis lecture
+   * du nouveau token par le compte principal. L'ancien cesse aussitôt de fonctionner. Anciennes clés restreintes supprimées.
+   */
   async function rotateSecret(companyId, appId) {
     const app = await loadApp(companyId, appId);
     const t = await tw();
-    const key = await createRestrictedKey(t, app.subaccountSid, `${app.name} (HARX)`, log).catch((e) => {
-      fail(502, 'APP_KEY_CREATE_FAILED', "Le nouveau secret n'a pas pu être créé. L'ancien reste valable : réessayez.", { twilioCode: e?.code || null });
-    });
-    const old = app.apiKeySid;
-    app.apiKeySid = key.sid;
-    await app.save();
-    if (old) {
-      try { await t.deleteKey(app.subaccountSid, old); } catch (e) {
-        app.staleKeySids = [...(app.staleKeySids || []), old];
-        await app.save();
-        log.error?.(`[applications] ancienne clé non supprimée (${app._id}, ${old}) : ${e?.message || e}`);
+    let authToken;
+    try {
+      const current = await t.fetchAuthToken(app.subaccountSid);
+      await t.rotateAuthToken(app.subaccountSid, current);
+      authToken = await t.fetchAuthToken(app.subaccountSid);
+      if (!authToken || authToken === current) log.warn?.(`[applications] token relu inchangé après la rotation (${app._id})`);
+    } catch (e) {
+      log.error?.(`[applications] rotation du token échouée (${app._id}) : ${e?.message || e}`);
+      fail(502, 'APP_TOKEN_ROTATE_FAILED', "Le nouveau token n'a pas pu être créé. L'ancien reste valable : réessayez dans quelques minutes.", { twilioCode: e?.code || null });
+    }
+    const stale = [];
+    for (const sid of [app.apiKeySid, ...(app.staleKeySids || [])].filter(Boolean)) {
+      try { await t.deleteKey(app.subaccountSid, sid); } catch (e) {
+        stale.push(sid);
+        log.error?.(`[applications] ancienne clé non supprimée (${app._id}, ${sid}) : ${e?.message || e}`);
       }
     }
-    return { app: appView(app), apiKeySecret: key.secret };
+    app.apiKeySid = null;
+    app.staleKeySids = stale;
+    await app.save();
+    return { app: appView(app, deps.now()), authToken };
   }
 
   async function setStatus(app, status, reason) {
@@ -526,179 +556,180 @@ export function createConnectedAppsService(overrides = {}) {
     const app = await loadApp(companyId, appId);
     if (app.status !== 'suspended') await setStatus(app, 'suspended', 'manual');
     else if (app.suspendedReason !== 'manual') { app.suspendedReason = 'manual'; await app.save(); }
-    return { app: appView(app) };
+    return { app: appView(app, deps.now()) };
   }
 
-  /** Reprise : refusée tant que le plafond du mois est atteint (le titulaire relève d'abord le plafond). */
+  /** Reprise : refusée tant que le solde est à 0 ou qu'une dette reste à payer. */
   async function resume(companyId, appId) {
     const app = await loadApp(companyId, appId);
-    if (app.status === 'active') return { app: appView(app) };
-    const usage = await readUsage(app, 'this');
-    if (usage && capReached(usage.billedCents, app.monthlyCapCents)) {
-      fail(409, 'APP_CAP_REACHED', "Le plafond du mois est atteint : relevez-le (ou videz-le) pour reprendre l'application.", { usage });
+    if (app.status === 'active') return { app: appView(app, deps.now()) };
+    const balance = await available(companyId);
+    const owed = Number(app.owedMinutes) || 0;
+    if (balance <= 0 || owed > 0) {
+      fail(409, 'APP_NO_BALANCE', "Votre solde de minutes est épuisé : rechargez-le pour reprendre l'application.", { balanceMinutes: balance, owedMinutes: owed });
     }
     await setStatus(app, 'active', null);
-    return { app: appView(app, usage) };
+    return { app: appView(app, deps.now()) };
   }
 
-  /** Plafond (centimes, null = sans plafond). Relevé au-dessus de la consommation : l'application suspendue pour plafond reprend. */
-  async function setCap(companyId, appId, value) {
-    const checked = validateCap(value);
-    if (!checked.ok) fail(400, 'APP_CAP_INVALID', checked.message);
-    const app = await loadApp(companyId, appId);
-    app.monthlyCapCents = checked.value;
-    await app.save();
-    const usage = await readUsage(app, 'this');
-    if (usage) await applyCap(app, usage);
-    return { app: appView(app, usage) };
-  }
-
-  /** Suspension / reprise selon le plafond (vérification périodique et changement de plafond). Une suspension manuelle n'est jamais levée ici. */
-  async function applyCap(app, usage) {
-    const reached = capReached(usage.billedCents, app.monthlyCapCents);
-    if (app.status === 'active' && reached) {
-      await setStatus(app, 'suspended', 'cap');
-      log.warn?.(`[applications] plafond atteint, application suspendue (${app._id}) : ${usage.billedCents} ≥ ${app.monthlyCapCents} centimes d'euro.`);
-      return 'suspended';
-    }
-    if (app.status === 'suspended' && app.suspendedReason === 'cap' && !reached) {
-      await setStatus(app, 'active', null);
-      log.log?.(`[applications] sous le plafond, application reprise (${app._id}).`);
-      return 'resumed';
-    }
-    return 'unchanged';
-  }
-
-  /** Suppression : numéro rendu au compte principal (et à HARX), clé supprimée, sous-compte fermé. */
+  /** Suppression : TOUS les numéros rendus au compte principal (et à HARX), anciennes clés supprimées, sous-compte fermé. */
   async function remove(companyId, appId) {
     const app = await loadApp(companyId, appId);
-    const { PhoneNumber } = await models();
     const t = await tw();
-    const main = t.mainAccountSid;
-    if (app.status === 'suspended') await t.setAccountStatus(app.subaccountSid, 'active').catch(() => {});
-    try {
-      await t.moveNumber({ fromAccountSid: app.subaccountSid, pnSid: app.twilioNumberSid, toAccountSid: main, addressSid: app.mainAddressSid, bundleSid: app.mainBundleSid });
-    } catch (e) {
-      if (app.status === 'suspended') await t.setAccountStatus(app.subaccountSid, 'suspended').catch(() => {});
-      fail(502, 'APP_NUMBER_RETURN_FAILED', "Le numéro n'a pas pu être rendu à votre compte HARX : l'application n'est pas supprimée. Réessayez dans quelques minutes.", { twilioCode: e?.code || null });
-    }
-    if (app.harxVoiceSnapshot) {
-      try { await t.updateNumber(main, app.twilioNumberSid, app.harxVoiceSnapshot); } catch (e) {
-        log.error?.(`[applications] réglages HARX non rétablis sur le numéro (${app._id}) : ${e?.message || e}`);
+    const sub = app.subaccountSid;
+    if (app.status === 'suspended') await t.setAccountStatus(sub, 'active').catch(() => {});
+    const left = numbersOf(app);
+    while (left.length) {
+      const entry = left[0];
+      try {
+        await moveBack(t, sub, entry, app._id);
+      } catch (e) {
+        // Numéros déjà rendus retirés de l'application ; elle est gardée (et re-suspendue si elle l'était).
+        setNumbers(app, left);
+        await app.save();
+        if (app.status === 'suspended') await t.setAccountStatus(sub, 'suspended').catch(() => {});
+        fail(502, 'APP_NUMBER_RETURN_FAILED', `Le numéro ${entry.phoneNumber} n'a pas pu être rendu à votre compte HARX : l'application n'est pas supprimée. Réessayez dans quelques minutes.`, { twilioCode: e?.code || null });
       }
+      await releaseLine(entry.phoneNumberId, app._id);
+      left.shift();
     }
-    const line = await PhoneNumber.findOne({ _id: app.phoneNumberId, connectedAppId: app._id }).lean();
-    await PhoneNumber.updateOne(
-      { _id: app.phoneNumberId, connectedAppId: app._id },
-      { $set: { connectedAppId: null, status: line?.connectedAppPreviousStatus || 'active' }, $unset: { connectedAppPreviousStatus: 1 } },
-    );
     for (const sid of [app.apiKeySid, ...(app.staleKeySids || [])].filter(Boolean)) {
-      try { await t.deleteKey(app.subaccountSid, sid); } catch (e) { log.warn?.(`[applications] clé ${sid} non supprimée : ${e?.message || e}`); }
+      try { await t.deleteKey(sub, sid); } catch (e) { log.warn?.(`[applications] clé ${sid} non supprimée : ${e?.message || e}`); }
     }
-    try { await t.setAccountStatus(app.subaccountSid, 'closed'); } catch (e) { log.error?.(`[applications] sous-compte non fermé (${app._id}) : ${e?.message || e}`); }
+    try { await t.setAccountStatus(sub, 'closed'); } catch (e) { log.error?.(`[applications] sous-compte non fermé (${app._id}) : ${e?.message || e}`); }
     app.status = 'closed';
     app.apiKeySid = null;
     app.staleKeySids = [];
     app.closedAt = deps.now();
     await app.save();
-    return { app: appView(app) };
-  }
-
-  /** Vérification périodique (≈ 15 min) : consommation du mois et plafond de chaque application active ou suspendue pour plafond. */
-  async function checkCaps() {
-    const { ConnectedApp } = await models();
-    const apps = await ConnectedApp.find({ $or: [{ status: 'active' }, { status: 'suspended', suspendedReason: 'cap' }] });
-    const result = { checked: 0, suspended: 0, resumed: 0, failed: 0 };
-    for (const app of apps) {
-      const usage = await readUsage(app, 'this');
-      if (!usage) { result.failed += 1; continue; }
-      result.checked += 1;
-      try {
-        app.lastUsage = { ...usage, at: deps.now() };
-        const out = await applyCap(app, usage);
-        if (out === 'suspended') result.suspended += 1;
-        if (out === 'resumed') result.resumed += 1;
-        if (out === 'unchanged') await app.save();
-      } catch (e) {
-        result.failed += 1;
-        log.error?.(`[applications] plafond non appliqué (${app._id}) : ${e?.message || e}`);
-      }
-    }
-    return result;
+    return { app: appView(app, deps.now()) };
   }
 
   /**
-   * Facturation du mois écoulé (au changement de mois) : une ligne de facture Stripe par application, sur le client Stripe de l'abonnement
-   * d'offre actif, rattachée à cet abonnement (prochaine facture). Idempotent par application + mois (AppBillingPeriod).
+   * Passage périodique d'UNE application (active, ou suspendue pour le solde) :
+   *  a. appels terminés du sous-compte depuis le curseur → débit idempotent (`app-call:<CallSid>`), part non couverte → dette ;
+   *  b. dette payée sur le solde disponible ;
+   *  c. pause si solde à 0 ou dette ; reprise si solde positif et dette payée (jamais une suspension manuelle) ;
+   *  d. alerte « 30 minutes » (une fois, réarmée au-dessus) ;
+   *  e. garde : un numéro du sous-compte qui n'est pas à l'application est retiré, journalisé, le titulaire prévenu.
    */
-  async function billPreviousMonth() {
-    const { ConnectedApp, AppBillingPeriod } = await models();
+  async function syncOne(app, t, out) {
+    const companyId = String(app.companyId);
     const now = deps.now();
-    const month = previousMonthKey(now);
-    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
-    const apps = await ConnectedApp.find({
-      subaccountSid: { $nin: [null, ''] }, createdAt: { $lt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)) },
-      $or: [{ status: { $in: ['active', 'suspended'] } }, { status: 'closed', closedAt: { $gte: monthStart } }],
-    });
-    const result = { month, invoiced: 0, skipped: 0, nothing: 0, mismatch: 0, failed: 0 };
-    for (const app of apps) {
-      const existing = await AppBillingPeriod.findOne({ appId: app._id, month }).lean();
-      if (existing && existing.status !== 'pending' && existing.status !== 'failed') { result.skipped += 1; continue; }
-      const usage = await readUsage(app, 'last');
-      if (!usage) { result.failed += 1; continue; }
-      const description = invoiceDescription(app.name, month);
-      const base = {
-        appId: app._id, companyId: app.companyId, month, costMicros: usage.costMicros, currency: usage.currency, usdEurRate: usage.usdEurRate, costEurMicros: usage.costEurMicros,
-        billedCents: usage.billedCents ?? 0, billedCurrency: BILLING_CURRENCY,
-        outboundMinutes: usage.outboundMinutes, inboundMinutes: usage.inboundMinutes, description,
-      };
-      let period;
-      try {
-        period = existing
-          ? await AppBillingPeriod.findOneAndUpdate({ _id: existing._id }, { $set: { ...base, status: 'pending', error: null } }, { new: true })
-          : await AppBillingPeriod.create({ ...base, status: 'pending' });
-      } catch (e) {
-        if (e?.code === 11000) { result.skipped += 1; continue; } // un autre passage a pris ce mois
-        throw e;
-      }
-      const markPeriod = (status, extra = {}) => AppBillingPeriod.updateOne({ _id: period._id }, { $set: { status, ...extra } });
-      if (usage.billedCents === null) {
-        // Devise Twilio ni USD ni EUR : aucun taux décidé, rien n'est facturé.
-        await markPeriod('currency_mismatch', { error: `Devise Twilio ${usage.currency || '?'} : aucun taux de conversion vers l'euro` });
-        result.mismatch += 1;
-        log.warn?.(`[applications] devise Twilio non convertible (${app._id}, ${month}) : ${usage.currency || '?'} ; non facturé.`);
-        continue;
-      }
-      if (usage.billedCents <= 0) { await markPeriod('nothing_to_bill'); result.nothing += 1; continue; }
-      try {
-        const target = await deps.billingTarget(app.companyId);
-        if (!target?.customerId) { await markPeriod('no_customer'); result.failed += 1; log.warn?.(`[applications] aucun client Stripe actif pour ${app.companyId} (${month}).`); continue; }
-        const stripe = await deps.stripe();
-        const customerCurrency = await stripe.customerCurrency(target.customerId);
-        if (customerCurrency && customerCurrency !== BILLING_CURRENCY) {
-          // Facturation en euros uniquement : un client Stripe déjà dans une autre devise ne peut pas recevoir une ligne en euros.
-          await markPeriod('currency_mismatch', { error: `Client Stripe en ${customerCurrency} : la consommation est facturée en eur` });
-          result.mismatch += 1;
-          log.warn?.(`[applications] client Stripe en ${customerCurrency} (${app._id}, ${month}) : facturation en euros impossible ; non facturé.`);
-          continue;
+    const month = monthKey(now);
+    if (!app.usage || app.usage.month !== month) app.usage = { month, minutes: 0, calls: 0 };
+
+    // a. Appels
+    if (!app.usageCursor) {
+      app.usageCursor = now; // premier passage (application d'avant le 05/12/2026) : point de départ, rien de rétroactif
+    } else {
+      const since = new Date(app.usageCursor);
+      const from = new Date(since.getTime() - CALLS_OVERLAP_MS);
+      const calls = (await t.listCalls(app.subaccountSid, { endTimeAfter: from }))
+        .filter((c) => c.status === 'completed' && c.endTime && new Date(c.endTime) >= from)
+        .sort((x, y) => new Date(x.endTime) - new Date(y.endTime));
+      let cursor = since;
+      for (const c of calls) {
+        const minutes = billedMinutes(c.duration);
+        if (minutes > 0) {
+          const r = await deps.wallet.debit({ companyId, keys: [`app-call:${c.sid}`], cost: minutes, seconds: Number(c.duration) || 0 });
+          if (r?.retryLater) break; // solde modifié par un autre débit : repris au passage suivant (curseur non avancé)
+          if (r) {
+            const waived = Number(r.waived) || 0;
+            app.owedMinutes = (Number(app.owedMinutes) || 0) + waived;
+            app.usage = { month, minutes: (Number(app.usage.minutes) || 0) + minutes, calls: (Number(app.usage.calls) || 0) + 1 };
+            out.debitedMinutes += Number(r.debit) || 0;
+            out.owedMinutes += waived;
+          }
         }
-        const item = await stripe.createInvoiceItem({
-          customerId: target.customerId, subscriptionId: target.subscriptionId, amountCents: usage.billedCents, currency: BILLING_CURRENCY,
-          description, metadata: { kind: 'connected_app_usage', appId: String(app._id), companyId: String(app.companyId), month },
-          idempotencyKey: `connected-app-${app._id}-${month}`,
-        });
-        await markPeriod('invoiced', { stripeInvoiceItemId: item?.id || null });
-        result.invoiced += 1;
-      } catch (e) {
-        await markPeriod('failed', { error: String(e?.message || e).slice(0, 300) });
-        result.failed += 1;
-        log.error?.(`[applications] facturation échouée (${app._id}, ${month}) : ${e?.message || e}`);
+        const end = new Date(c.endTime);
+        if (end > cursor) cursor = end;
+      }
+      app.usageCursor = cursor;
+    }
+
+    // b. Dette
+    let balance = await available(companyId);
+    if (app.owedMinutes > 0 && balance > 0) {
+      const pay = Math.min(app.owedMinutes, balance);
+      const r = await deps.wallet.debit({ companyId, keys: [`app-owed:${app._id}:${Date.now()}-${(owedSeq += 1)}`], cost: pay, seconds: 0 });
+      if (r && !r.retryLater) {
+        app.owedMinutes = Math.max(0, app.owedMinutes - (Number(r.debit) || 0));
+        balance = await available(companyId);
       }
     }
-    return result;
+    await app.save();
+
+    // c. Pause / reprise
+    const blocked = balance <= 0 || app.owedMinutes > 0;
+    if (app.status === 'active' && blocked) {
+      await setStatus(app, 'suspended', 'balance');
+      out.suspended += 1;
+      log.warn?.(`[applications] solde épuisé, application en pause (${app._id}) ; dette : ${app.owedMinutes} min.`);
+      await notify(app, 'paused', { owed: app.owedMinutes });
+    } else if (app.status === 'suspended' && app.suspendedReason !== 'manual' && !blocked) {
+      await setStatus(app, 'active', null);
+      out.resumed += 1;
+      log.log?.(`[applications] solde rechargé, application reprise (${app._id}).`);
+    }
+
+    // d. Alerte « 30 minutes »
+    if (balance > LOW_BALANCE_MINUTES) {
+      if (app.lowBalanceAlertAt) { app.lowBalanceAlertAt = null; await app.save(); }
+    } else if (balance > 0 && app.status === 'active' && !app.lowBalanceAlertAt) {
+      app.lowBalanceAlertAt = deps.now();
+      await app.save();
+      await notify(app, 'low_balance', { available: balance });
+      out.alerts += 1;
+    }
+
+    // e. Garde des numéros
+    // Numéros relus en base : un ajout en cours (enregistré avant le déplacement) depuis le début du passage n'est jamais retiré.
+    const { ConnectedApp } = await models();
+    const fresh = await ConnectedApp.findOne({ _id: app._id }).lean();
+    const owned = new Set([...numbersOf(app), ...numbersOf(fresh || {})].map((n) => n.twilioNumberSid));
+    for (const n of await t.listNumbers(app.subaccountSid)) {
+      if (owned.has(n.sid)) continue;
+      try {
+        await t.releaseNumber(app.subaccountSid, n.sid);
+        out.removedNumbers += 1;
+        log.error?.(`[applications] numéro acheté par l'application retiré (${app._id}) : ${n.phoneNumber} (${n.sid}).`);
+        await notify(app, 'number_removed', { phoneNumber: n.phoneNumber });
+      } catch (e) {
+        log.error?.(`[applications] numéro acheté par l'application NON retiré (${app._id}, ${n.sid}) : ${e?.message || e}`);
+      }
+    }
   }
 
-  return { list, create, rotateSecret, suspend, resume, setCap, remove, checkCaps, billPreviousMonth, applyCap };
+  let running = false;
+  /** Passage périodique (≈ 60 s) de toutes les applications actives ou suspendues pour le solde. Un passage à la fois. */
+  async function syncApps() {
+    const out = { checked: 0, debitedMinutes: 0, owedMinutes: 0, suspended: 0, resumed: 0, alerts: 0, removedNumbers: 0, failed: 0 };
+    if (running) return { ...out, skipped: true };
+    running = true;
+    try {
+      const { ConnectedApp } = await models();
+      const apps = await ConnectedApp.find({ subaccountSid: { $nin: [null, ''] }, $or: [{ status: 'active' }, { status: 'suspended', suspendedReason: { $in: ['balance', 'cap'] } }] });
+      if (!apps.length) return out;
+      const t = await tw();
+      // Une entreprise à la fois par file (même solde) ; plusieurs entreprises en parallèle, au plus `concurrency`.
+      const byCompany = new Map();
+      for (const a of apps) { const k = String(a.companyId); if (!byCompany.has(k)) byCompany.set(k, []); byCompany.get(k).push(a); }
+      await mapLimit([...byCompany.values()], deps.concurrency || TWILIO_READ_CONCURRENCY, async (group) => {
+        for (const app of group) {
+          try { await syncOne(app, t, out); out.checked += 1; } catch (e) {
+            out.failed += 1;
+            log.error?.(`[applications] passage échoué (${app._id}) : ${e?.message || e}`);
+          }
+        }
+      });
+      return out;
+    } finally {
+      running = false;
+    }
+  }
+
+  return { list, create, addNumber, rotateSecret, suspend, resume, remove, syncApps };
 }
 
 let shared = null;
