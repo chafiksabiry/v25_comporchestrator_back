@@ -63,6 +63,10 @@ export function countsAsAttempt(v) {
   return true;
 }
 
+/** Dossiers dont les images encore conservées peuvent être reprises par un nouvel envoi (refus : 24 h ; revue : jusqu'à la décision). */
+const REUSABLE_STATUSES = ['rejected', 'review'];
+/** Même type de pièce et même offre : seules ces pièces peuvent compléter un brouillon. */
+const sameShape = (a, b) => a?.docType === b?.docType && (a?.offer || null) === (b?.offer || null);
 const fileView = (f) => ({ fileId: String(f._id), kind: f.kind, mime: f.mime, size: f.size });
 const uniq = (a) => [...new Set(a.filter(Boolean))];
 
@@ -151,8 +155,10 @@ export function createIdentityService({
     const { list, draft, current, approved } = await snapshot(companyId);
     const used = attemptsUsed(list);
     const draftFiles = draft ? await store.listFiles(draft._id) : [];
-    const currentFiles = current && current.status === 'rejected' ? await store.listFiles(current._id) : [];
+    const currentFiles = current && REUSABLE_STATUSES.includes(current.status) ? await store.listFiles(current._id) : [];
     const shown = current || null;
+    // Brouillon partiel (un seul document remplacé) : pièces encore conservées sur le dossier précédent, reprises à l'envoi.
+    const keptKinds = draft && current && sameShape(draft, current) ? uniq(currentFiles.map((f) => f.kind).filter((k) => !draftFiles.some((f) => f.kind === k))) : [];
     return {
       enabled: c.enabled,
       offer: (draft || shown)?.offer || null,
@@ -160,7 +166,7 @@ export function createIdentityService({
       status: shown ? shown.status : draft ? 'draft' : 'none',
       verificationId: shown ? String(shown._id) : null,
       docType: draft?.docType || shown?.docType || null,
-      draft: draft ? { docType: draft.docType, files: draftFiles.map(fileView) } : null,
+      draft: draft ? { docType: draft.docType, files: draftFiles.map(fileView), keptKinds } : null,
       reasons: shown?.decision?.reasonCodes || [],
       facts: shown?.extracted?.facts || null,
       checks: publicChecks(shown),
@@ -174,7 +180,7 @@ export function createIdentityService({
       attemptsLeftTotal: Math.max(0, c.maxAiAttemptsTotal - used.total),
       reviewEtaHours: c.reviewEtaHours,
       reviewRequested: Boolean(shown?.reviewRequestedAt),
-      canReanalyze: Boolean(shown && shown.status === 'rejected' && currentFiles.length && !draft),
+      canReanalyze: Boolean(shown && REUSABLE_STATUSES.includes(shown.status) && currentFiles.length && !draft),
       imagesDeleted: Boolean(shown && ['approved', 'rejected'].includes(shown.status) && !currentFiles.length),
     };
   }
@@ -217,21 +223,19 @@ export function createIdentityService({
   async function submit(req, companyId, userId) {
     const c = cfg();
     const snap = await snapshot(companyId);
-    let target = snap.draft;
-    if (!target && snap.current?.status === 'rejected') {
-      // Correction de la déclaration après un refus : nouvelle analyse avec les images encore conservées (24 h), sans renvoi.
-      const kept = await store.listFiles(snap.current._id);
-      if (kept.length) {
-        target = await store.createVerification({ companyId: String(companyId), userId: userId ? String(userId) : null, status: 'draft', docType: snap.current.docType, offer: snap.current.offer || null });
-        await store.moveFiles(snap.current._id, target._id);
-        await store.setFilesExpiry(target._id, new Date(now().getTime() + c.fileTtlMs));
-      }
-    }
-    if (!target) throw new IdentityError(409, 'FILES_MISSING', { missing: REQUIRED.id_card });
-    const traveler = isTraveler(target);
-    const files = await store.listFiles(target._id);
+    // Dossier précédent refusé ou en revue dont les images sont encore conservées : ses pièces sont reprises, soit toutes (correction
+    // de la déclaration, aucun nouvel envoi), soit celles qui manquent au brouillon (un seul document remplacé, même type de pièce).
+    const prev = snap.current && REUSABLE_STATUSES.includes(snap.current.status) ? snap.current : null;
+    const prevFiles = prev ? await store.listFiles(prev._id) : [];
+    const draftFiles = snap.draft ? await store.listFiles(snap.draft._id) : [];
+    const take = !snap.draft ? prevFiles : prev && sameShape(snap.draft, prev) ? prevFiles.filter((f) => !draftFiles.some((d) => d.kind === f.kind)) : [];
+    const shape = snap.draft || (take.length ? { docType: prev.docType, offer: prev.offer || null } : null);
+    if (!shape) throw new IdentityError(409, 'FILES_MISSING', { missing: REQUIRED.id_card });
+    // Contrôles AVANT tout déplacement : un envoi refusé (pièce manquante, déclaration incomplète) laisse le dossier précédent intact.
+    const traveler = isTraveler(shape);
+    const files = [...draftFiles, ...take];
     if (!traveler) {
-      const missing = requiredKinds(target).filter((k) => !files.some((f) => f.kind === k));
+      const missing = requiredKinds(shape).filter((k) => !files.some((f) => f.kind === k));
       if (missing.length) throw new IdentityError(409, 'FILES_MISSING', { missing });
     }
     // Déclaration relue côté serveur : rien n'est lu dans le corps de la requête.
@@ -241,12 +245,27 @@ export function createIdentityService({
     if (traveler && declared.residence && !TRAVELER_NUMBER_COUNTRIES.includes(declared.residence)) incomplete.push('residence');
     if (incomplete.length) throw new IdentityError(409, 'DECLARATION_INCOMPLETE', { missing: incomplete });
     if (traveler) {
-      const missing = requiredKinds(target, declared).filter((k) => !files.some((f) => f.kind === k));
+      const missing = requiredKinds(shape, declared).filter((k) => !files.some((f) => f.kind === k));
       if (missing.length) throw new IdentityError(409, 'FILES_MISSING', { missing });
+    }
+    let target = snap.draft;
+    if (take.length) {
+      const reusedFrom = String(prev._id);
+      if (target) target = await store.updateVerification(target._id, { reusedFrom });
+      else target = await store.createVerification({ companyId: String(companyId), userId: userId ? String(userId) : null, status: 'draft', docType: prev.docType, offer: prev.offer || null, reusedFrom });
+      // Mêmes fichiers déplacés (même identifiant, donc même chiffrement) : aucune copie, aucun déchiffrement.
+      await store.moveFiles(prev._id, target._id, { ids: take.map((f) => String(f._id)) });
+      // Conservation inchangée : après un refus (images gardées 24 h), le nouvel envoi repart sur la durée d'un envoi, comme avant ;
+      // depuis une revue, chaque image garde son échéance (30 jours au plus après son envoi).
+      if (prev.status === 'rejected') await store.setFilesExpiry(target._id, new Date(now().getTime() + c.fileTtlMs));
+      // Documents remplacés par l'abonné : le dossier précédent est clos juste après, ses anciennes images ne servent plus.
+      if (take.length < prevFiles.length) await store.deleteFilesOf(prev._id);
     }
     const used = attemptsUsed(snap.list);
     const attempt = (snap.list.filter((v) => v.status !== 'draft').length || 0) + 1;
     await store.supersedeOthers(companyId, target._id, ['review', 'rejected', 'processing']);
+    // Dossier en revue remplacé par ce nouvel envoi : sa demande Inbox est close (plus rien à décider pour l'équipe).
+    if (prev?.status === 'review') reportDecided(prev, 'dossier remplacé par un nouvel envoi de l’abonné');
     if ((used.today >= c.maxAiAttemptsPerDay || used.total >= c.maxAiAttemptsTotal) && traveler) {
       // Traveler : jamais de revue par l'équipe (validation automatique seulement) ; refus motivé, nouvel essai plus tard.
       await store.updateVerification(target._id, {

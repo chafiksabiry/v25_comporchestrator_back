@@ -35,6 +35,8 @@ import { startIntegrationsWorker } from './src/integrations/runtime.js';
 import { internalRoutes } from './src/routes/internal.js';
 import { aiAgentRoutes } from './src/routes/aiAgent.js';
 import { lineCapacityRoutes } from './src/routes/lineCapacity.js';
+import { connectedAppsRoutes } from './src/routes/connectedApps.js';
+import { connectedAppsService } from './src/services/connectedApps.js';
 import { purgeExpiredBenchRecordings, migrateAiAgentSettings } from './src/services/aiInbound.js';
 import { companyNotificationRoutes } from './src/routes/companyNotifications.js';
 import { createWhatsAppModule } from './src/whatsapp/index.js';
@@ -42,6 +44,7 @@ import { createSalesIqModule } from './src/salesiq/index.js';
 import { createInboxRecorder } from './src/salesiq/inboxRecorder.js';
 import { registerSupportDesk } from './src/support/inboxRequests.js';
 import { emailBlockers } from './src/support/notify.js';
+import { startSupportDeskJobs } from './src/support/agent/index.js';
 import { startMessageReminders } from './src/services/messageReminders.js';
 import { purgePhoneContactsAfterCancel } from './src/services/contactsRetention.js';
 import { removeTombstoneExpiry } from './src/models/ContactTombstone.js';
@@ -50,6 +53,7 @@ import { clearExpiredRetractions } from './src/services/retractionService.js';
 import { resolveExpiredPendingReviews, flagWeeklyAiAudits } from './src/controllers/escrowController.js';
 import { billExpiredTrialLines, reconcilePendingMonthlyLines, terminateSuspendedLines } from './src/services/phoneLineBillingService.js';
 import { syncPlanMetadataFromStripe } from './src/services/planMetadataSync.js';
+import { retryFailedAnalyses } from './src/services/voicemailAnalysis.js';
 import { applyMailOwnership } from './src/services/mailOwnershipMigration.js';
 import { startGraceSweeper } from './src/services/minutesGrace.js';
 import { identityVerificationRoutes, identityAdminRoutes } from './src/routes/identityVerification.js';
@@ -61,6 +65,9 @@ import { nomadTravelerRoutes } from './src/routes/nomadTraveler.js';
 import { expireTravelers, ensureTravelerPlan } from './src/services/nomadTraveler.js';
 import { startTrialCallJobs } from './src/services/trialCall/jobs.js';
 import { runNomadNumberLifecycle } from './src/services/nomadNumberLifecycle.js';
+import { createLaunchOfferRoutes } from './src/routes/launchOffer.js';
+import { launchOfferService } from './src/services/launchOffer/index.js';
+import { createMongoStore as createLaunchStore } from './src/services/launchOffer/store.js';
 import { mongoTrialStore } from './src/services/trialCall/store.js';
 
 const app = express();
@@ -89,12 +96,29 @@ mongoose.connect(config.mongodbUri, {
       .then(([{ resyncInboundWebhooks }, { phoneNumberService }, { PhoneNumber }]) => resyncInboundWebhooks({ PhoneNumber, twilioClient: phoneNumberService.twilioClient }))
       .catch((e) => console.error('[inbound-resync] :', e?.message || e));
   }
+  // Diagnostic en lecture seule des capacités voix / SMS / MMS des numéros Twilio : avec LOG_TWILIO_CAPABILITIES=1 seulement.
+  if (String(process.env.LOG_TWILIO_CAPABILITIES || '').trim() === '1') {
+    Promise.all([import('./src/services/twilioCapabilitiesReport.js'), import('./src/services/phoneNumberService.js'), import('./src/models/PhoneNumber.js')])
+      .then(([{ logTwilioCapabilities }, { phoneNumberService }, { PhoneNumber }]) => logTwilioCapabilities({
+        twilioClient: phoneNumberService.twilioClient,
+        PhoneNumber,
+        accountSid: config.twilioAccountSid,
+        db: mongoose.connection.db,
+      }))
+      .catch((e) => console.error('[twilio-capabilities] :', e?.message || e));
+  }
   // SMS (28/11/2026) : avec SMS_WEBHOOK_SETUP=1, les lignes Twilio actives de CETTE base qui ont les SMS et dont la voix pointe déjà
   // vers CET environnement reçoivent la smsUrl de cet environnement. Sans la variable : rien.
   if (String(process.env.SMS_WEBHOOK_SETUP || '').trim() === '1') {
     Promise.all([import('./src/services/smsLine.js'), import('./src/services/phoneNumberService.js'), import('./src/models/PhoneNumber.js'), import('./src/services/trialCall/config.js')])
       .then(([{ setupSmsWebhooks }, { phoneNumberService }, { PhoneNumber }, { configuredTrialNumbers }]) => setupSmsWebhooks({ PhoneNumber, twilioClient: phoneNumberService.twilioClient, trialNumbers: configuredTrialNumbers() }))
       .catch((e) => console.error('[sms-setup] :', e?.message || e));
+  }
+  // Diagnostic voix en lecture seule (alertes Twilio 48 h, appels vers les identités client) : avec LOG_TWILIO_VOICE_ALERTS=1 seulement.
+  if (String(process.env.LOG_TWILIO_VOICE_ALERTS || '').trim() === '1') {
+    Promise.all([import('./src/services/twilioVoiceAlertsReport.js'), import('./src/services/phoneNumberService.js')])
+      .then(([{ logTwilioVoiceAlerts }, { phoneNumberService }]) => logTwilioVoiceAlerts({ twilioClient: phoneNumberService.twilioClient }))
+      .catch((e) => console.error('[twilio-voix] :', e?.message || e));
   }
   // Diagnostic SMS en lecture seule (A2P 10DLC, services de messagerie, numéros) : avec LOG_TWILIO_SMS=1 seulement.
   if (String(process.env.LOG_TWILIO_SMS || '').trim() === '1') {
@@ -108,14 +132,22 @@ mongoose.connect(config.mongodbUri, {
     Promise.all([import('./src/services/twilioGbMobileBundleReport.js'), import('./src/services/phoneNumberService.js'), import('./src/services/nomadTraveler.js')])
       .then(([{ logGbMobileBundleReport }, { phoneNumberService }, { searchTravelerNumbers }]) => logGbMobileBundleReport({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid, searchTraveler: (cc) => searchTravelerNumbers(cc, { limit: 50 }) }))
       .catch((e) => console.error('[twilio-gb-mobile] :', e?.message || e));
-  }}).catch((error) => {
+  }
   // Dossier Twilio « United Kingdom: Mobile - Business » (décision du fondateur du 29/11/2026) : création idempotente, évaluation, soumission
   // seulement si conforme ; avec GB_MOBILE_BUNDLE_SETUP=1 seulement (traitement ponctuel en recette, variable remise à 0 ensuite).
   if (String(process.env.GB_MOBILE_BUNDLE_SETUP || '').trim() === '1') {
     Promise.all([import('./src/services/twilioGbMobileBundleSetup.js'), import('./src/services/phoneNumberService.js')])
       .then(([{ setupGbMobileBundle }, { phoneNumberService }]) => setupGbMobileBundle({ twilioClient: phoneNumberService.twilioClient, sourceBundleSid: config.twilioGbBundleSid }))
       .catch((e) => console.error('[twilio-gb-mobile-setup] :', e?.message || e));
-  }  console.error('❌ MongoDB connection error:', error);
+  }
+  // Diagnostic en lecture seule des prix / exigences Telnyx pour l'Italie : avec LOG_TELNYX_IT_PRICING=1 seulement.
+  if (String(process.env.LOG_TELNYX_IT_PRICING || '').trim() === '1') {
+    Promise.all([import('./src/services/telnyxItalyPricingReport.js'), import('axios')])
+      .then(([{ logTelnyxItalyPricing }, { default: axios }]) => logTelnyxItalyPricing({ apiKey: config.telnyxApiKey, http: axios }))
+      .catch((e) => console.error('[telnyx-it-pricing] :', e?.message || e));
+  }
+}).catch((error) => {
+  console.error('❌ MongoDB connection error:', error);
   process.exit(1); // Exit if we can't connect to database
 });
 
@@ -134,6 +166,8 @@ registerSupportDesk({ store: whatsappModule.store });
   const blockers = emailBlockers();
   if (blockers.length) console.warn(`[support-notify] e-mail des escalades inactif : ${blockers.join(', ')} manquant(s)${process.env.WHATSAPP_SUPPORT_NOTIFY_WEBHOOK_URL ? ' (webhook actif)' : ' ; aucun webhook non plus'}`);
 }
+// Agent support IA (SUPPORT_AGENT_ENABLED, désactivé par défaut) : passage toutes les 15 min ; relève de support@harx.ai (SUPPORT_GMAIL_ENABLED).
+startSupportDeskJobs(whatsappModule.supportDesk, { isReady: () => mongoose.connection.readyState === 1 });
 const salesIqRecorder = createInboxRecorder(whatsappModule.store, { enabled: !/^(0|false|no|off)$/i.test(String(process.env.SALESIQ_INBOX_RECORD ?? '1')) });
 app.use('/api/salesiq', createSalesIqModule({ record: salesIqRecorder }).router);
 
@@ -187,6 +221,8 @@ app.use('/api/payments/checkout', paymentCheckoutRoutes);
 app.use('/api/internal', internalRoutes);
 app.use('/api/ai-agent', aiAgentRoutes);
 app.use('/api/line-capacity', lineCapacityRoutes);
+// Applications connectées (04/12/2026) : sous-compte Twilio, numéro et clé restreinte par application externe (titulaire seulement).
+app.use('/api/connected-apps', connectedAppsRoutes);
 app.use('/api/integrations', integrationsRoutes);
 app.use('/api/public/v1', publicApiRoutes);
 app.use('/api/inbound-settings', inboundSettingsRoutes);
@@ -210,6 +246,8 @@ app.use('/api/nomad-app', nomadAppLinkRoutes);
 app.use('/api/sms', smsRoutes);
 // NOMAD Traveler (26/11/2026) : offre, pièces de voyage, numéros US/CA/UK/FR, paiement unique.
 app.use('/api/nomad/traveler', nomadTravelerRoutes);
+// Opération « 1 mois offert » + parrainage (01/12/2026, NOMAD_LAUNCH_OFFER=2026-12, fin en dur le 31/12/2026 23:59 Paris).
+app.use('/api/nomad/launch-offer', createLaunchOfferRoutes({ service: launchOfferService }));
 
 // HARX WhatsApp AI Assistant : webhook Meta + liaison de compte + administration du support (voir docs/WHATSAPP_AI_ASSISTANT.md).
 app.use('/api/whatsapp', whatsappModule.router);
@@ -303,6 +341,15 @@ setInterval(() => {
   });
 }, RETRACTION_CRON_MS);
 
+// Opération « 1 mois offert » : codes et réserves créés au démarrage (idempotent) ; toutes les heures : rappels J-3 (comptes sans carte),
+// crédits parrains en attente, codes parrains des abonnés NOMAD actifs.
+setTimeout(() => { if (mongoose.connection.readyState === 1) createLaunchStore().then((s) => s.ensureSeed()).catch((e) => console.warn('[mois-offert] codes :', e?.message || e)); }, 25 * 1000);
+setInterval(() => {
+  if (mongoose.connection.readyState !== 1) return;
+  launchOfferService().then((s) => s.runJobs()).then((r) => { if (r.reminders || r.credits || r.referralCodes) console.log('[mois-offert] passage :', JSON.stringify(r)); })
+    .catch((err) => console.warn('[mois-offert-cron]', err?.message || err));
+}, 60 * 60 * 1000);
+
 // NOMAD Traveler : résiliation automatique au 21e jour (numéro rendu au fournisseur, minutes restantes perdues). Idempotent, toutes les 15 min ;
 // TRAVELER_EXPIRY_DRY_RUN=true : journalise sans rien modifier. Forfait local Traveler créé au démarrage (idempotent).
 setTimeout(() => { if (mongoose.connection.readyState === 1) ensureTravelerPlan().catch((e) => console.warn('[nomad-traveler] forfait :', e?.message || e)); }, 20 * 1000);
@@ -310,6 +357,21 @@ setInterval(() => {
   if (mongoose.connection.readyState !== 1) return;
   expireTravelers().catch((err) => console.warn('[nomad-traveler-cron]', err?.message || err));
 }, 15 * 60 * 1000);
+
+// Applications connectées : plafond mensuel vérifié toutes les 15 min (suspension du sous-compte au-delà, reprise sous le plafond) ;
+// facturation du mois écoulé (coût opérateur + 30 %) toutes les heures, idempotente par application et par mois (AppBillingPeriod).
+setInterval(() => {
+  if (mongoose.connection.readyState !== 1) return;
+  connectedAppsService().checkCaps()
+    .then((r) => { if (r.suspended || r.resumed || r.failed) console.log('[applications] plafonds :', JSON.stringify(r)); })
+    .catch((err) => console.warn('[applications-plafond-cron]', err?.message || err));
+}, 15 * 60 * 1000);
+setInterval(() => {
+  if (mongoose.connection.readyState !== 1) return;
+  connectedAppsService().billPreviousMonth()
+    .then((r) => { if (r.invoiced || r.mismatch || r.failed) console.log('[applications] facturation :', JSON.stringify(r)); })
+    .catch((err) => console.warn('[applications-facturation-cron]', err?.message || err));
+}, 60 * 60 * 1000);
 
 // Métadonnées des produits Stripe (dont phone_line_price_cents) -> forfaits : au démarrage puis toutes les 6 h, en plus du
 // webhook product.updated, pour qu'un webhook manqué ne laisse pas un prix de ligne périmé.
@@ -328,6 +390,13 @@ startGraceSweeper({
 
 // Appel d'essai gratuit : balayeur (coupure à 60 s) et détection d'anomalie, seulement si l'essai est actif au démarrage.
 startTrialCallJobs({ controller: trialCallController, store: mongoTrialStore, isReady: () => mongoose.connection.readyState === 1 });
+
+// Messages du répondeur dont l'analyse IA a échoué pour une cause transitoire (délai dépassé, réseau, 5xx) : reprise différée, 3 reprises au plus.
+setInterval(() => {
+  retryFailedAnalyses().catch((err) => {
+    console.warn('[voicemail-analysis-retry]', err.message);
+  });
+}, 10 * 60 * 1000);
 
 // Vérification d'identité : une analyse interrompue par un redémarrage part en revue humaine (jamais validée par défaut).
 setInterval(() => {

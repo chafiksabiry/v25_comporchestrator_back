@@ -219,7 +219,8 @@ export async function agentCapacity({ companyId, limits, db }) {
   const enforcement = { from: iso(rule.from), active: (await enforcementFor({ companyId, db })).enforced };
   const company = oid(companyId);
   const rows = await PhoneNumber.find({ companyId: String(companyId) }).lean();
-  const live = rows.filter((l) => !['terminated', 'release_failed'].includes(String(l.billingStatus)));
+  // Numéro d'une application connectée : hors des lignes HARX (ni affectable, ni compté).
+  const live = rows.filter((l) => !['terminated', 'release_failed'].includes(String(l.billingStatus)) && !l.connectedAppId);
   const oldest = oldestOf(live);
   const byAgent = new Map();
   let free = [];

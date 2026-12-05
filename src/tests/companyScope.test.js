@@ -27,6 +27,13 @@ await assert.rejects(() => callerCompanyId({ user: {}, headers: {} }), (e) => e 
 clearCompanyCache();
 lookup(async () => ({ ok: true, json: async () => ({ success: true, data: { companyId: null } }) }));
 assert.equal(await callerCompanyId(req('u2')), null);
+// Recette du 02/12/2026 : la société est créée juste après l'inscription ; « aucune société » ne doit jamais rester en cache.
+clearCompanyCache();
+let created = false;
+lookup(async () => ({ ok: true, json: async () => ({ success: true, data: { companyId: created ? 'c9' : null } }) }));
+assert.equal(await callerCompanyId(req('u5')), null);
+created = true;
+assert.equal(await callerCompanyId(req('u5')), 'c9', 'la société créée juste après est vue tout de suite');
 clearCompanyCache();
 lookup(async () => ({ ok: false, status: 500 }));
 await assert.rejects(() => callerCompanyId(req('u3')), (e) => e.status === 503);
