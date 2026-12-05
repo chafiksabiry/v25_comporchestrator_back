@@ -435,9 +435,12 @@ export function createConnectedAppsService(overrides = {}) {
         // du clone).
         const clone = await t.cloneBundle(app.mainBundleSid, sub.sid, `${checkedName.value} – ${line.phoneNumber}`);
         app.subBundleSid = clone.sid;
-        const addresses = await t.listAddresses(sub.sid);
-        if (!addresses.length) throw new Error('adresse du dossier cloné introuvable dans le sous-compte');
-        app.subAddressSid = addresses[0].sid;
+        // Numéro sans adresse exigée (mobile UK : dossier sans adresse) : seul le dossier est transmis.
+        if (app.mainAddressSid) {
+          const addresses = await t.listAddresses(sub.sid);
+          if (!addresses.length) throw new Error('adresse du dossier cloné introuvable dans le sous-compte');
+          app.subAddressSid = addresses[0].sid;
+        }
       } else if (app.mainAddressSid) {
         // Sans dossier réglementaire (numéro US par exemple) : l'adresse du numéro est recréée dans le sous-compte.
         const a = await t.fetchAddress(main, app.mainAddressSid);
