@@ -358,20 +358,14 @@ setInterval(() => {
   expireTravelers().catch((err) => console.warn('[nomad-traveler-cron]', err?.message || err));
 }, 15 * 60 * 1000);
 
-// Applications connectées : plafond mensuel vérifié toutes les 15 min (suspension du sous-compte au-delà, reprise sous le plafond) ;
-// facturation du mois écoulé (coût opérateur + 30 %) toutes les heures, idempotente par application et par mois (AppBillingPeriod).
+// Applications connectées : toutes les 60 s, appels des sous-comptes décomptés du solde de minutes HARX (idempotent par appel), pause
+// à solde nul ou dette, reprise au rechargement, alerte à 30 minutes, retrait des numéros achetés par l'application elle-même.
 setInterval(() => {
   if (mongoose.connection.readyState !== 1) return;
-  connectedAppsService().checkCaps()
-    .then((r) => { if (r.suspended || r.resumed || r.failed) console.log('[applications] plafonds :', JSON.stringify(r)); })
-    .catch((err) => console.warn('[applications-plafond-cron]', err?.message || err));
-}, 15 * 60 * 1000);
-setInterval(() => {
-  if (mongoose.connection.readyState !== 1) return;
-  connectedAppsService().billPreviousMonth()
-    .then((r) => { if (r.invoiced || r.mismatch || r.failed) console.log('[applications] facturation :', JSON.stringify(r)); })
-    .catch((err) => console.warn('[applications-facturation-cron]', err?.message || err));
-}, 60 * 60 * 1000);
+  connectedAppsService().syncApps()
+    .then((r) => { if (r.debitedMinutes || r.owedMinutes || r.suspended || r.resumed || r.alerts || r.removedNumbers || r.failed) console.log('[applications] passage :', JSON.stringify(r)); })
+    .catch((err) => console.warn('[applications-cron]', err?.message || err));
+}, 60 * 1000);
 
 // Métadonnées des produits Stripe (dont phone_line_price_cents) -> forfaits : au démarrage puis toutes les 6 h, en plus du
 // webhook product.updated, pour qu'un webhook manqué ne laisse pas un prix de ligne périmé.
