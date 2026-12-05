@@ -254,6 +254,8 @@ export function twilioOpsFrom(client, mainAccountSid) {
     fetchNumber: async (accountSid, pnSid) => acct(accountSid).incomingPhoneNumbers(pnSid).fetch(),
     fetchAddress: async (accountSid, addressSid) => acct(accountSid).addresses(addressSid).fetch(),
     createAddress: async (accountSid, fields) => { const a = await acct(accountSid).addresses.create(fields); return { sid: a.sid }; },
+    // GET /2010-04-01/Accounts/{sub}/Addresses : adresses du sous-compte (celle créée par le clone du dossier réglementaire).
+    listAddresses: async (accountSid) => (await acct(accountSid).addresses.list({ limit: 20 })).map((a) => ({ sid: a.sid })),
     // POST https://numbers.twilio.com/v2/RegulatoryCompliance/Bundles/{BundleSid}/Clones (TargetAccountSid). Le clone est créé
     // « twilio-approved » d'après la documentation (clones-resource).
     // NON VÉRIFIÉ : que `bundle_sid` de la réponse soit bien le SID du NOUVEAU dossier dans le sous-compte (l'exemple de la
@@ -421,25 +423,30 @@ export function createConnectedAppsService(overrides = {}) {
       done.subaccount = sub.sid;
       app.subaccountSid = sub.sid;
       await app.save();
-      // 2. Adresse : celle déjà utilisée par le numéro (lue chez Twilio), recréée dans le sous-compte.
+      // 2. Adresse et dossier réglementaire du numéro (lus chez Twilio).
       const number = await t.fetchNumber(main, line.twilioId);
       app.mainAddressSid = number?.addressSid || null;
       app.mainBundleSid = number?.bundleSid || null;
       app.harxVoiceSnapshot = Object.fromEntries(VOICE_FIELDS.map((f) => [f, number?.[f] ?? '']));
-      if (app.mainAddressSid) {
+      if (app.mainBundleSid) {
+        // 3. Dossier réglementaire cloné dans le sous-compte. Le clone crée lui-même, dans le sous-compte, l'adresse rattachée au dossier :
+        // c'est elle qu'il faut donner au transfert. Une adresse recréée à côté est refusée par Twilio (« Address [AD…] not contained in
+        // bundle », numéro FR, recette 05/12/2026 ; constaté chez Twilio : chaque sous-compte en échec contenait l'adresse recréée ET celle
+        // du clone).
+        const clone = await t.cloneBundle(app.mainBundleSid, sub.sid, `${checkedName.value} – ${line.phoneNumber}`);
+        app.subBundleSid = clone.sid;
+        const addresses = await t.listAddresses(sub.sid);
+        if (!addresses.length) throw new Error('adresse du dossier cloné introuvable dans le sous-compte');
+        app.subAddressSid = addresses[0].sid;
+      } else if (app.mainAddressSid) {
+        // Sans dossier réglementaire (numéro US par exemple) : l'adresse du numéro est recréée dans le sous-compte.
         const a = await t.fetchAddress(main, app.mainAddressSid);
-        // NON VÉRIFIÉ : que Twilio accepte, pour un numéro FR, une adresse RECRÉÉE (et non l'adresse rattachée au dossier cloné).
         const created = await t.createAddress(sub.sid, {
           customerName: a.customerName, street: a.street, ...(a.streetSecondary ? { streetSecondary: a.streetSecondary } : {}),
           city: a.city, region: a.region, postalCode: a.postalCode, isoCountry: a.isoCountry,
           friendlyName: (a.friendlyName || `Adresse ${checkedName.value}`).slice(0, 64),
         });
         app.subAddressSid = created.sid;
-      }
-      // 3. Dossier réglementaire cloné dans le sous-compte.
-      if (app.mainBundleSid) {
-        const clone = await t.cloneBundle(app.mainBundleSid, sub.sid, `${checkedName.value} – ${line.phoneNumber}`);
-        app.subBundleSid = clone.sid;
       }
       await app.save();
       // 4. Déplacement du numéro, puis retrait des réglages voix / SMS de HARX : l'application branche elle-même son webhook.
