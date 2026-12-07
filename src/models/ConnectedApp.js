@@ -21,6 +21,15 @@ const numberSchema = new mongoose.Schema({
   pending: { type: Boolean, default: false },
 }, { _id: false });
 
+// Journal de l'application (maquette validée le 07/12/2026) : événements (création, numéro ajouté ou retiré, nouveau token, pause, reprise,
+// alerte solde bas), les 200 plus récents. `minutes` : solde à l'alerte, ou dette à la pause.
+const eventSchema = new mongoose.Schema({
+  at: { type: Date, required: true },
+  type: { type: String, required: true },
+  phoneNumber: { type: String, default: undefined },
+  minutes: { type: Number, default: undefined },
+}, { _id: false });
+
 const connectedAppSchema = new mongoose.Schema({
   companyId: { type: mongoose.Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
   name: { type: String, required: true, trim: true, maxlength: 60 },
@@ -43,6 +52,7 @@ const connectedAppSchema = new mongoose.Schema({
   },
   // Alerte « 30 minutes » envoyée (une fois) ; remise à null quand le solde repasse au-dessus.
   lowBalanceAlertAt: { type: Date, default: null },
+  events: { type: [eventSchema], default: [] },
   createdBy: { type: String, default: null },
   // Anciens champs (application à UN numéro, clé restreinte, plafond mensuel) : gardés pour les applications existantes.
   // `phoneNumberId` / `phoneNumber` : premier numéro (compatibilité) ; lus comme numbers[0] quand `numbers` est vide.
