@@ -207,35 +207,92 @@ export function appView(app, now = new Date()) {
   };
 }
 
-/** E-mails au titulaire (texte court, français, « HARX »). */
+/**
+ * E-mails au titulaire, aux couleurs HARX (maquette maquette-mail/mails-apps validée par le fondateur le 07/12/2026) :
+ * logo sur bandeau dégradé, étiquette, titre, texte, encadré, bouton vers le portail, pied de page. Texte ≥ 14 px.
+ * Le texte brut (textContent) reste envoyé avec le HTML.
+ */
+const plural = (n, one, many) => (n > 1 ? many : one);
 export function appEmail(kind, v) {
   const sign = "L'équipe HARX";
   if (kind === 'low_balance') {
+    const para = `Il reste **${v.available} minutes** sur le solde HARX de votre entreprise. L'application « ${v.name} » se mettra en pause quand le solde sera épuisé.`;
     return {
       subject: `HARX – plus que ${v.available} minutes pour l'application ${v.name}`,
-      text: `Bonjour,\n\nIl reste ${v.available} minutes sur le solde HARX de votre entreprise. L'application « ${v.name} » se mettra en pause quand le solde sera épuisé.\n\nRechargez votre solde depuis votre espace HARX.\n\n${sign}`,
+      text: `Bonjour,\n\n${para.replace(/\*\*/g, '')}\n\nRechargez votre solde depuis votre espace HARX.\n\n${sign}`,
+      parts: { badge: 'Solde bas', tone: 'warn', title: `Plus que ${v.available} minutes pour ${v.name}`, paras: [para],
+        box: `Solde actuel : **${v.available} min**\nApplication concernée : **${v.name}**`, cta: 'Recharger mon solde', to: 'billing' },
     };
   }
   if (kind === 'paused') {
-    const debt = v.owed > 0 ? `\n\n${v.owed} minute${v.owed > 1 ? 's' : ''} consommée${v.owed > 1 ? 's' : ''} au-delà du solde ser${v.owed > 1 ? 'ont prises' : 'a prise'} en premier sur la prochaine recharge.` : '';
+    const owed = Number(v.owed) || 0;
+    const debt = owed > 0 ? `${owed} minute${plural(owed, '', 's')} consommée${plural(owed, '', 's')} au-delà du solde ser${plural(owed, 'a prise', 'ont prises')} en premier sur la prochaine recharge.` : '';
+    const p1 = `Le solde de minutes HARX de votre entreprise est épuisé : l'application « ${v.name} » est en pause. Ses appels entrants et sortants sont refusés.`;
     return {
       subject: `HARX – l'application ${v.name} est en pause`,
-      text: `Bonjour,\n\nLe solde de minutes HARX de votre entreprise est épuisé : l'application « ${v.name} » est en pause. Ses appels entrants et sortants sont refusés.${debt}\n\nElle reprendra d'elle-même dès que vous aurez rechargé votre solde depuis votre espace HARX.\n\n${sign}`,
+      text: `Bonjour,\n\n${p1}${debt ? `\n\n${debt}` : ''}\n\nElle reprendra d'elle-même dès que vous aurez rechargé votre solde depuis votre espace HARX.\n\n${sign}`,
+      parts: { badge: 'En pause', tone: 'bad', title: `L'application ${v.name} est en pause`,
+        paras: [p1, "Elle reprendra d'elle-même dès que vous aurez rechargé votre solde."], box: debt, cta: 'Recharger mon solde', to: 'billing' },
     };
   }
   if (kind === 'number_removed') {
+    const p1 = `Le numéro **${v.phoneNumber}** a été acheté directement par l'application « ${v.name} ». Seul HARX achète les numéros : celui-ci a été retiré aussitôt.`;
+    const p2 = "Pour ajouter un numéro à l'application, achetez-le dans HARX puis attribuez-le à l'application.";
     return {
       subject: `HARX – numéro retiré de l'application ${v.name}`,
-      text: `Bonjour,\n\nLe numéro ${v.phoneNumber} a été acheté directement par l'application « ${v.name} ». Seul HARX achète les numéros : celui-ci a été retiré aussitôt.\n\nPour ajouter un numéro à l'application, achetez-le dans HARX puis attribuez-le à l'application.\n\n${sign}`,
+      text: `Bonjour,\n\n${p1.replace(/\*\*/g, '')}\n\n${p2}\n\n${sign}`,
+      parts: { badge: 'Numéro retiré', tone: 'info', title: `Un numéro a été retiré de ${v.name}`, paras: [p1, p2], box: '', cta: 'Ouvrir mes applications', to: 'apps' },
     };
   }
   throw new Error(`e-mail inconnu : ${kind}`);
 }
 
 const escapeHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-/** HTML de l'e-mail : texte à 16 px (jamais sous 14 px). */
-export const emailHtml = (text) => `<div style="font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.5;color:#1e293b;">${
-  text.split(/\n{2,}/).map((p) => `<p style="margin:0 0 14px;font-size:16px;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`).join('')}</div>`;
+/** Texte échappé ; **gras** et retours à la ligne mis en forme. */
+const rich = (s) => escapeHtml(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
+const TONES = { warn: ['#fef3c7', '#92400e'], bad: ['#ffe4e6', '#9f1239'], info: ['#e0e7ff', '#3730a3'] };
+export const EMAIL_LOGO_URL = 'https://harx.ai/logo_harx.png';
+export const EMAIL_PORTAL_PATHS = { billing: '/cloud/receptionist/facturation', apps: '/cloud/receptionist/applications' };
+
+/** Adresse du bouton : APP_EMAIL_PORTAL_URL, à défaut FRONTEND_BASE_URL (+ l'écran) ; sans base valide, pas de bouton. */
+export function emailCtaUrl(to, env = process.env) {
+  const base = String(env.APP_EMAIL_PORTAL_URL || env.FRONTEND_BASE_URL || '').trim().replace(/\/+$/, '');
+  return /^https:\/\/[^\s"<>]+$/i.test(base) ? `${base}${EMAIL_PORTAL_PATHS[to] || EMAIL_PORTAL_PATHS.apps}` : null;
+}
+
+/** HTML de l'e-mail aux couleurs HARX ; sans `parts` (ancien appel), simple mise en page du texte. */
+export function emailHtml(mail, { company, env = process.env } = {}) {
+  const m = typeof mail === 'string' ? { text: mail } : mail;
+  const p = (s) => `<p style="margin:0 0 14px;font-size:16px;line-height:1.55;color:#1e293b;">${rich(s)}</p>`;
+  if (!m.parts) {
+    return `<div style="font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.5;color:#1e293b;">${
+      String(m.text).split(/\n{2,}/).map((x) => `<p style="margin:0 0 14px;font-size:16px;">${escapeHtml(x).replace(/\n/g, '<br>')}</p>`).join('')}</div>`;
+  }
+  const t = m.parts;
+  const [bg, fg] = TONES[t.tone] || TONES.info;
+  const logo = String(env.APP_EMAIL_LOGO_URL || EMAIL_LOGO_URL);
+  const cta = t.cta ? emailCtaUrl(t.to, env) : null;
+  const who = company ? `<b>${escapeHtml(company)}</b>` : 'votre entreprise';
+  return `<!DOCTYPE html><html lang="fr"><body style="margin:0;padding:0;background:#f4f1f6;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f1f6;padding:24px 12px;"><tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:16px;overflow:hidden;font-family:Arial,Helvetica,sans-serif;">
+<tr><td style="background-color:#e11d48;background:linear-gradient(90deg,#f59e0b,#ef1c24 45%,#c2189b);padding:18px 24px;">
+<table role="presentation" cellpadding="0" cellspacing="0"><tr>
+<td><img src="${escapeHtml(logo)}" width="48" height="48" alt="HARX" style="display:block;border:2px solid #ffffff;border-radius:10px;"></td>
+<td style="padding-left:14px;color:#ffffff;font-size:14px;font-weight:700;letter-spacing:1px;">APPLICATIONS CONNECTÉES</td>
+</tr></table></td></tr>
+<tr><td style="padding:26px 28px 8px;">
+<span style="display:inline-block;padding:5px 12px;border-radius:999px;background:${bg};color:${fg};font-size:14px;font-weight:700;">${escapeHtml(t.badge)}</span>
+<h1 style="margin:14px 0 16px;font-size:22px;line-height:1.3;color:#0f172a;">${escapeHtml(t.title)}</h1>
+${p('Bonjour,')}${t.paras.map(p).join('')}
+${t.box ? `<div style="margin:4px 0 18px;padding:16px 18px;border:1px solid #fecdd3;border-radius:14px;background:#fff1f2;font-size:15px;line-height:1.5;color:#1e293b;">${rich(t.box)}</div>` : ''}
+${cta ? `<p style="margin:6px 0 22px;"><a href="${escapeHtml(cta)}" style="display:inline-block;padding:14px 26px;border-radius:999px;background-color:#e11d48;background:linear-gradient(90deg,#e11d48,#db2777);color:#ffffff;font-size:16px;font-weight:700;text-decoration:none;">${escapeHtml(t.cta)}</a></p>` : ''}
+<p style="margin:0 0 22px;font-size:16px;color:#1e293b;">L'équipe HARX</p>
+</td></tr>
+<tr><td style="padding:16px 28px 20px;border-top:1px solid #f1e4ea;background:#fcf7f9;font-size:14px;line-height:1.5;color:#64748b;">
+Vous recevez cet e-mail en tant que titulaire du compte HARX de ${who}.<br>HARX · Paramétrage › Applications connectées
+</td></tr></table></td></tr></table></body></html>`;
+}
 
 /** Exécute `fn` sur chaque élément, au plus `limit` à la fois. */
 async function mapLimit(items, limit, fn) {
@@ -369,10 +426,10 @@ export function defaultDeps() {
         return await userEmail(c?.userId);
       } catch { return null; }
     },
-    sendEmail: async ({ to, subject, text }) => {
+    sendEmail: async ({ to, subject, text, html }) => {
       const { isEmailConfigured, sendMail, senderEmail } = await import('./emailService.js');
       if (!isEmailConfigured()) { console.warn('[applications] e-mail non envoyé : envoi d’e-mails non configuré'); return false; }
-      await sendMail({ sender: { email: senderEmail(), name: 'HARX' }, to: [{ email: to }], subject, htmlContent: emailHtml(text), textContent: text });
+      await sendMail({ sender: { email: senderEmail(), name: 'HARX' }, to: [{ email: to }], subject, htmlContent: html || emailHtml(text), textContent: text });
       return true;
     },
     concurrency: Number(process.env.TWILIO_READ_CONCURRENCY) || TWILIO_READ_CONCURRENCY,
@@ -415,7 +472,9 @@ export function createConnectedAppsService(overrides = {}) {
       const to = await deps.ownerEmail(app);
       if (!to) { log.warn?.(`[applications] e-mail « ${kind} » non envoyé (${app._id}) : adresse du titulaire introuvable`); return false; }
       const m = appEmail(kind, { name: app.name, ...vars });
-      return Boolean(await deps.sendEmail({ to, subject: m.subject, text: m.text, kind, appId: String(app._id) }));
+      const company = await Promise.resolve(deps.companyName?.(app.companyId)).catch(() => null);
+      const html = emailHtml(m, { company });
+      return Boolean(await deps.sendEmail({ to, subject: m.subject, text: m.text, html, kind, appId: String(app._id) }));
     } catch (e) {
       log.warn?.(`[applications] e-mail « ${kind} » non envoyé (${app._id}) : ${e?.message || e}`);
       return false;
