@@ -4,9 +4,10 @@
  * En postpayé, l'application ne puise plus dans le solde de minutes de l'entreprise et ne se met plus en pause quand ce solde est épuisé.
  * Ses minutes (même décompte qu'en prépayé : 1 minute entamée = 1 minute) sont additionnées par mois (UTC, mois de FIN de l'appel) et
  * facturées au CLIENT de l'application le 1er du mois suivant, par une facture Stripe (envoi Stripe, payable à 30 jours, carte, SEPA
- * ou virement selon les moyens actifs du compte Stripe ; taxe calculée par Stripe Tax).
- *  - Prix : tarif HARX de la tranche de 30 minutes (5 € HT), soit 0,1667 € HT la minute.
- *  - Plafond mensuel HT (défaut 300 €) : au plafond, l'application est mise en pause (ou le titulaire seulement prévenu, au choix).
+ * ou virement selon les moyens actifs du compte Stripe).
+ *  - Prix TTC, aucune taxe ajoutée (décision du fondateur du 07/12/2026, option 1) : tarif HARX de la tranche de 30 minutes (5 €),
+ *    soit 0,1667 € la minute. Jamais de Stripe Tax sur ces factures.
+ *  - Plafond mensuel (défaut 300 €) : au plafond, l'application est mise en pause (ou le titulaire seulement prévenu, au choix).
  *    Alerte par e-mail à 80 % du plafond, au titulaire et au client (une fois par mois).
  *  - Facture impayée 15 jours après l'échéance : application en pause, titulaire prévenu ; reprise dès que la facture est payée.
  *
@@ -30,7 +31,7 @@ export const monthLabel = (month) => { const [y, m] = String(month).split('-').m
 /** Début (UTC) du mois suivant 'AAAA-MM'. */
 export const nextMonthStart = (month) => { const [y, m] = String(month).split('-').map(Number); return new Date(Date.UTC(y, m, 1)); };
 
-/** Montant HT (centimes) de `minutes` au prix de la tranche de 30 minutes. */
+/** Montant TTC (centimes) de `minutes` au prix de la tranche de 30 minutes. */
 export const amountCents = (minutes, pricePer30Cents = POSTPAID_DEFAULTS.pricePer30Cents) => Math.round((Number(minutes) || 0) * (Number(pricePer30Cents) || 0) / 30);
 /** Prix unitaire par minute (centimes, décimal, pour Stripe `unit_amount_decimal`). */
 export const unitAmountDecimal = (pricePer30Cents = POSTPAID_DEFAULTS.pricePer30Cents) => (Number(pricePer30Cents) / 30).toFixed(10).replace(/0+$/, '').replace(/\.$/, '');
@@ -153,20 +154,13 @@ export function stripeBillingOps(getStripe) {
       }
       return out.id;
     },
-    /** Facture brouillon du mois (taxe Stripe Tax si possible, sinon sans taxe automatique). */
+    /** Facture brouillon du mois : prix TTC, aucune taxe ajoutée (pas de Stripe Tax). */
     async createInvoice({ customerId, month, appId, companyId, appName, currency, daysUntilDue }) {
-      const stripe = getStripe();
-      const base = {
+      return getStripe().invoices.create({
         customer: customerId, collection_method: 'send_invoice', days_until_due: daysUntilDue, currency: String(currency).toLowerCase(),
-        auto_advance: false, description: `Minutes d'appel ${appName} — ${monthLabel(month)}`,
+        auto_advance: false, description: `Minutes d'appel ${appName} — ${monthLabel(month)}`, automatic_tax: { enabled: false },
         metadata: { purpose: 'connected_app_postpaid', connectedAppId: String(appId), companyId: String(companyId), month },
-      };
-      try {
-        return await stripe.invoices.create({ ...base, automatic_tax: { enabled: true } }, { idempotencyKey: `harx-app-invoice-${appId}-${month}-tax` });
-      } catch (e) {
-        console.warn(`[applications] facture sans taxe automatique (${appId}, ${month}) : ${e?.message || e}`);
-        return stripe.invoices.create(base, { idempotencyKey: `harx-app-invoice-${appId}-${month}` });
-      }
+      }, { idempotencyKey: `harx-app-invoice-${appId}-${month}` });
     },
     async addLine({ customerId, invoiceId, month, appId, appName, minutes, pricePer30Cents, currency }) {
       await getStripe().invoiceItems.create({
