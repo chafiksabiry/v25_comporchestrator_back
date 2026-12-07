@@ -6,10 +6,13 @@ import { authenticate } from '../middleware/auth.js';
 const router = express.Router();
 router.get('/', authenticate, c.list);
 router.post('/', authenticate, c.create);
+router.get('/:id/journal', authenticate, c.journal);
+router.get('/:id/journal.csv', authenticate, c.journalExport);
 router.post('/:id/secret', authenticate, c.rotateSecret);
 router.post('/:id/suspend', authenticate, c.suspend);
 router.post('/:id/resume', authenticate, c.resume);
 router.post('/:id/numbers', authenticate, c.addNumber);
+router.put('/:id/billing', authenticate, c.setBilling);
 router.delete('/:id', authenticate, c.remove);
 
 export const connectedAppsRoutes = router;

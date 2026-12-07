@@ -21,6 +21,49 @@ const numberSchema = new mongoose.Schema({
   pending: { type: Boolean, default: false },
 }, { _id: false });
 
+// Journal de l'application (maquette validée le 07/12/2026) : événements (création, numéro ajouté ou retiré, nouveau token, pause, reprise,
+// alerte solde bas), les 200 plus récents. `minutes` : solde à l'alerte, ou dette à la pause.
+const eventSchema = new mongoose.Schema({
+  at: { type: Date, required: true },
+  type: { type: String, required: true },
+  phoneNumber: { type: String, default: undefined },
+  minutes: { type: Number, default: undefined },
+}, { _id: false });
+
+// Facturation postpayée (maquette maquette-postpaid validée le 07/12/2026) : consommation par mois, factures Stripe au client.
+const periodSchema = new mongoose.Schema({ month: String, minutes: { type: Number, default: 0 }, calls: { type: Number, default: 0 } }, { _id: false });
+const invoiceSchema = new mongoose.Schema({
+  month: { type: String, required: true },
+  stripeInvoiceId: { type: String, default: null },
+  lineAdded: { type: Boolean, default: false },
+  number: { type: String, default: null },
+  // Stripe : draft, open, paid, void, uncollectible.
+  status: { type: String, default: 'draft' },
+  minutes: { type: Number, default: 0 },
+  totalCents: { type: Number, default: null },
+  currency: { type: String, default: null },
+  hostedUrl: { type: String, default: null },
+  pdfUrl: { type: String, default: null },
+  dueAt: { type: Date, default: null },
+  checkedAt: { type: Date, default: null },
+}, { _id: false });
+const billingSchema = new mongoose.Schema({
+  mode: { type: String, enum: ['prepaid', 'postpaid'], default: 'prepaid' },
+  since: { type: Date, default: null },
+  customer: { name: String, email: String, country: String, vatNumber: String },
+  stripeCustomerId: { type: String, default: null },
+  pricePer30Cents: { type: Number, default: 500 },
+  currency: { type: String, default: 'EUR' },
+  monthlyCapCents: { type: Number, default: 30000 },
+  atCap: { type: String, enum: ['pause', 'notify'], default: 'pause' },
+  graceDays: { type: Number, default: 15 },
+  capAlertMonth: { type: String, default: null },
+  periods: { type: [periodSchema], default: [] },
+  // Appels déjà comptés en postpayé (relecture avec recouvrement) : SID seulement.
+  seenSids: { type: [String], default: [] },
+  invoices: { type: [invoiceSchema], default: [] },
+}, { _id: false });
+
 const connectedAppSchema = new mongoose.Schema({
   companyId: { type: mongoose.Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
   name: { type: String, required: true, trim: true, maxlength: 60 },
@@ -29,8 +72,9 @@ const connectedAppSchema = new mongoose.Schema({
   // 'pending' : création en cours (étapes Twilio pas toutes faites) ; jamais montrée comme active.
   status: { type: String, enum: ['pending', 'active', 'suspended', 'closed'], default: 'pending' },
   // 'balance' : solde de minutes épuisé ou dette (reprise automatique dès que le solde redevient positif et la dette payée) ;
-  // 'manual' : suspendue par le titulaire (jamais levée automatiquement) ; 'cap' : ancien plafond mensuel (abandonné le 05/12/2026).
-  suspendedReason: { type: String, enum: ['balance', 'manual', 'cap', null], default: null },
+  // 'manual' : suspendue par le titulaire (jamais levée automatiquement) ; 'cap' : plafond mensuel postpayé atteint (07/12/2026) ;
+  // 'unpaid' : facture postpayée impayée 15 jours après l'échéance.
+  suspendedReason: { type: String, enum: ['balance', 'manual', 'cap', 'unpaid', null], default: null },
   // Minutes consommées au-delà du solde (appel en cours quand le solde atteint 0) : prises en premier à la recharge suivante.
   owedMinutes: { type: Number, min: 0, default: 0 },
   // Fin (EndTime) du dernier appel du sous-compte décompté. null : jamais lu (premier passage = point de départ, rien de rétroactif).
@@ -43,6 +87,8 @@ const connectedAppSchema = new mongoose.Schema({
   },
   // Alerte « 30 minutes » envoyée (une fois) ; remise à null quand le solde repasse au-dessus.
   lowBalanceAlertAt: { type: Date, default: null },
+  events: { type: [eventSchema], default: [] },
+  billing: { type: billingSchema, default: () => ({}) },
   createdBy: { type: String, default: null },
   // Anciens champs (application à UN numéro, clé restreinte, plafond mensuel) : gardés pour les applications existantes.
   // `phoneNumberId` / `phoneNumber` : premier numéro (compatibilité) ; lus comme numbers[0] quand `numbers` est vide.

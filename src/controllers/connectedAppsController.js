@@ -60,6 +60,23 @@ export function createConnectedAppsController(deps = {}) {
     addNumber: run(async (req, res, { companyId }) => send(res, { app: (await svc().addNumber(companyId, req.params.id, req.body?.phoneNumberId)).app })),
     suspend: run(async (req, res, { companyId }) => send(res, { app: (await svc().suspend(companyId, req.params.id)).app })),
     resume: run(async (req, res, { companyId }) => send(res, { app: (await svc().resume(companyId, req.params.id)).app })),
+    // Journal (07/12/2026) : période (from, to), filtre, page suivante (cursor) ; export CSV avec les numéros complets.
+    journal: run(async (req, res, { companyId }) => {
+      const q = req.query || {};
+      noStore(res);
+      return send(res, await svc().journal(companyId, req.params.id, { from: q.from, to: q.to, filter: q.filter, cursor: q.cursor }));
+    }),
+    journalExport: run(async (req, res, { companyId }) => {
+      const q = req.query || {};
+      const out = await svc().journalExport(companyId, req.params.id, { from: q.from, to: q.to, filter: q.filter, tz: q.tz });
+      noStore(res);
+      res.set('Content-Type', 'text/csv; charset=utf-8');
+      res.set('Content-Disposition', `attachment; filename="${out.filename}"`);
+      res.set('X-Journal-Truncated', out.truncated ? '1' : '0');
+      return res.status(200).send(out.csv);
+    }),
+    // Facturation (07/12/2026) : prépayé, ou postpayé (client facturé, plafond mensuel, choix au plafond).
+    setBilling: run(async (req, res, { companyId }) => send(res, { app: (await svc().setBilling(companyId, req.params.id, req.body?.billing || {})).app })),
     remove: run(async (req, res, { companyId }) => send(res, { app: (await svc().remove(companyId, req.params.id)).app })),
   };
 }

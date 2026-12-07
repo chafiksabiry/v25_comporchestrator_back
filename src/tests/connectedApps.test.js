@@ -14,6 +14,7 @@ process.env.TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID || 'ACtest';
 process.env.TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN || 'x';
 
 const S = await import('../services/connectedApps.js');
+const P = await import('../services/connectedAppsPostpaid.js');
 const { createConnectedAppsController } = await import('../controllers/connectedAppsController.js');
 const { guardCompanyAccess } = await import('../middleware/companyGuard.js');
 const { listLinesFor } = await import('../services/phoneNumberList.js');
@@ -97,6 +98,18 @@ function fakeTwilio({ failOn = null } = {}) {
       releaseNumber: async (accountSid, pnSid) => { note('releaseNumber', { accountSid, pnSid }); const i = subNumbers.findIndex((n) => n.sid === pnSid); if (i >= 0) subNumbers.splice(i, 1); },
       listCalls: async (accountSid, { endTimeAfter }) => { note('listCalls', { accountSid, endTimeAfter }); return subCalls.filter((c) => new Date(c.endTime) >= endTimeAfter).map((c) => ({ status: 'completed', ...c })); },
       deleteKey: async (accountSid, keySid) => { note('deleteKey', { accountSid, keySid }); },
+      // Journal : pages de 2 appels, du plus récent au plus ancien ; page suivante = adresse Twilio du sous-compte.
+      pageCalls: async (accountSid, { startTimeAfter, startTimeBefore, status, pageSize }, nextUrl) => {
+        note('pageCalls', { accountSid, status, nextUrl, pageSize });
+        const all = subCalls.filter((c) => (!status || (c.status || 'completed') === status)
+          && (!c.startTime || (new Date(c.startTime) >= startTimeAfter && new Date(c.startTime) <= startTimeBefore)))
+          .map((c) => ({ status: 'completed', direction: 'outbound-api', ...c }))
+          .sort((a, b) => new Date(b.startTime || 0) - new Date(a.startTime || 0));
+        const size = Math.min(pageSize, 2);
+        const start = nextUrl ? Number(new URL(nextUrl).searchParams.get('Page')) * size : 0;
+        const more = start + size < all.length;
+        return { calls: all.slice(start, start + size), nextUrl: more ? `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Calls.json?Page=${start / size + 1}&PageSize=${size}` : null };
+      },
     },
   };
 }
@@ -114,8 +127,29 @@ function fakeWallet(minutes = 100) {
       w.debits.push({ keys, cost, debit, seconds });
       return { wallet: {}, debit, waived: cost - debit };
     },
+    charged: async (companyId, keys) => new Set(keys.filter((k) => w.charged.has(k))),
   };
   return w;
+}
+
+// ---------- Stripe simulé (factures postpayées) ----------
+function fakeBilling() {
+  const b = { ops: [], invoices: new Map(), failOn: null, n: 0 };
+  const note = (op, args) => { b.ops.push({ op, ...args }); if (b.failOn === op) { b.failOn = null; throw new Error(`échec simulé ${op}`); } };
+  const view = (inv) => ({ ...inv });
+  b.api = {
+    upsertCustomer: async (args) => { note('upsertCustomer', args); return args.customerId || 'cus_test1'; },
+    createInvoice: async (args) => { note('createInvoice', args); b.n += 1; const inv = { id: `in_${b.n}`, status: 'draft', total: 0, currency: 'eur', lines: [] }; b.invoices.set(inv.id, inv); return view(inv); },
+    addLine: async (args) => { note('addLine', args); const inv = b.invoices.get(args.invoiceId); inv.lines.push(args); inv.total = P.amountCents(args.minutes, args.pricePer30Cents); },
+    finalizeAndSend: async (id) => {
+      note('finalizeAndSend', { id });
+      const inv = b.invoices.get(id);
+      Object.assign(inv, { status: 'open', number: `F-${id}`, due_date: Math.floor(Date.UTC(2027, 0, 31) / 1000), hosted_invoice_url: `https://pay.example/${id}`, invoice_pdf: `https://pay.example/${id}.pdf` });
+      return view(inv);
+    },
+    fetchInvoice: async (id) => { note('fetchInvoice', { id }); return view(b.invoices.get(id)); },
+  };
+  return b;
 }
 
 function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:00Z'), minutes = 100 } = {}) {
@@ -134,6 +168,7 @@ function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:
   const log = { log: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) };
   const wallet = fakeWallet(minutes);
   const mails = [];
+  const billing = fakeBilling();
   const service = S.createConnectedAppsService({
     twilio: async () => twilio.ops,
     models: async () => ({ ConnectedApp, PhoneNumber }),
@@ -141,11 +176,12 @@ function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:
     wallet: wallet.api,
     ownerEmail: async () => 'titulaire@example.test',
     sendEmail: async (m) => { mails.push(m); return true; },
+    billing: billing.api,
     concurrency: 2,
     now: () => clock,
     log,
   });
-  return { service, twilio, ConnectedApp, PhoneNumber, L1, L2, LT, logs, wallet, mails, setNow: (d) => { clock = d; } };
+  return { service, twilio, ConnectedApp, PhoneNumber, L1, L2, LT, logs, wallet, mails, billing, setNow: (d) => { clock = d; } };
 }
 const at = (iso) => new Date(iso);
 const createDojoo = (env) => env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
@@ -165,7 +201,7 @@ test('création : sous-compte → clone du dossier → adresse du clone → dép
   assert.equal(c.updateNumber.fields.voiceUrl, '');
   // Réponse : token une fois ; vue conforme au contrat.
   assert.equal(out.authToken, `${TOKEN}-1`);
-  assert.deepEqual(Object.keys(out.app).sort(), ['accountSid', 'createdAt', 'id', 'name', 'numbers', 'owedMinutes', 'phoneNumber', 'status', 'suspendedReason', 'usage'].sort());
+  assert.deepEqual(Object.keys(out.app).sort(), ['accountSid', 'billing', 'createdAt', 'id', 'name', 'numbers', 'owedMinutes', 'phoneNumber', 'status', 'suspendedReason', 'usage'].sort());
   assert.equal(out.app.accountSid, SUB);
   assert.equal(out.app.status, 'active');
   assert.equal(out.app.suspendedReason, null);
@@ -384,6 +420,8 @@ test('passage : solde épuisé pendant un appel → l\'appel va au bout, dette, 
   assert.equal(env.mails.length, 1);
   assert.match(env.mails[0].subject, /en pause/);
   assert.match(env.mails[0].text, /4 minutes consommées au-delà du solde/);
+  assert.match(env.mails[0].html, /<b>NIPUX EXPERTS<\/b>/, 'HTML aux couleurs HARX, nom de l’entreprise');
+  assert.match(env.mails[0].html, /<b>4 minutes<\/b>|4 minutes consommées/);
   // « Reprendre » refusé tant que le solde est nul ou la dette impayée.
   await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_NO_BALANCE' && e.status === 409 && e.extra.owedMinutes === 4);
   // Recharge partielle (3) : dette ramenée à 1, toujours en pause.
@@ -605,4 +643,349 @@ test('twilioOpsFrom : token lu par le compte principal ; rotation faite AU NOM d
 
 test('minutes décomptées : 1 minute entamée = 1 minute', () => {
   assert.deepEqual([0, 1, 59, 60, 61, 120, 121].map(S.billedMinutes), [0, 1, 1, 1, 2, 2, 3]);
+});
+
+// ---------- journal de l'application (maquette validée le 07/12/2026) ----------
+const jcall = (sid, o) => ({ sid, from: '+33188000001', to: '+33763123412', direction: 'outbound-api', status: 'completed', ...o });
+
+test('journal : appels de la période, décompte de chacun, correspondant masqué, numéro de l\'application en clair, pages suivantes', async () => {
+  const env = setup({ minutes: 100 });
+  const out = await createDojoo(env);
+  env.twilio.subCalls.push(
+    jcall('CAold', { duration: '120', startTime: '2026-12-05T09:30:00Z', endTime: '2026-12-05T09:32:00Z' }),
+    jcall('CAok', { duration: '214', startTime: '2026-12-05T10:01:00Z', endTime: '2026-12-05T10:04:34Z' }),
+    jcall('CAbusy', { status: 'busy', duration: '0', startTime: '2026-12-05T10:05:00Z', endTime: '2026-12-05T10:05:05Z' }),
+  );
+  env.setNow(at('2026-12-05T10:07:00Z'));
+  await env.service.syncApps(); // CAok décompté
+  // CAin terminé après ce passage : décompté au passage suivant.
+  env.twilio.subCalls.push(jcall('CAin', { direction: 'inbound', from: '+33669001177', to: '+33188000001', duration: '123', startTime: '2026-12-05T10:06:00Z', endTime: '2026-12-05T10:08:03Z' }));
+  env.setNow(at('2026-12-05T10:09:00Z'));
+  const range = { from: '2026-12-05T00:00:00Z', to: '2026-12-05T23:59:59Z' };
+  const p1 = await env.service.journal(C1, out.app.id, range);
+  assert.deepEqual(p1.calls.map((c) => [c.sid, c.direction, c.status, c.billing, c.minutes]), [
+    ['CAin', 'inbound', 'completed', 'pending', 3],
+    ['CAbusy', 'outbound', 'busy', 'none', 0],
+  ]);
+  assert.equal(p1.calls[0].from, '+33669••••77');
+  assert.equal(p1.calls[0].to, '+33188000001');
+  assert.equal(p1.calls[1].to, '+33763••••12');
+  assert.ok(p1.cursor && p1.cursor.startsWith(`https://api.twilio.com/2010-04-01/Accounts/${SUB}/Calls.json?`));
+  assert.deepEqual(p1.usage, { month: '2026-12', minutes: 4, calls: 1 });
+  assert.equal(p1.balanceMinutes, 96);
+  assert.deepEqual(p1.events.map((e) => [e.type, e.phoneNumber]), [['created', '+33188000001']]);
+  const p2 = await env.service.journal(C1, out.app.id, { ...range, cursor: p1.cursor });
+  assert.deepEqual(p2.calls.map((c) => [c.sid, c.billing, c.minutes]), [['CAok', 'debited', 4], ['CAold', 'not_billed', 0]]);
+  assert.equal(p2.cursor, null);
+  assert.deepEqual(p2.events, []);
+  // Filtres
+  const missed = await env.service.journal(C1, out.app.id, { ...range, filter: 'missed' });
+  assert.deepEqual(missed.calls.map((c) => c.sid), ['CAbusy']);
+  const done = await env.service.journal(C1, out.app.id, { ...range, filter: 'completed' });
+  assert.ok(done.calls.every((c) => c.status === 'completed'));
+  assert.equal(env.twilio.calls.filter((c) => c.op === 'pageCalls').at(-1).status, 'completed');
+});
+
+test('journal : page suivante d\'un autre compte ou d\'une autre adresse refusée ; période invalide ou trop longue refusée', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  for (const cursor of ['https://evil.example/x', `https://api.twilio.com/2010-04-01/Accounts/${MAIN}/Calls.json?Page=1`, `https://api.twilio.com/2010-04-01/Accounts/${SUB}/Recordings.json?Page=1`]) {
+    await assert.rejects(env.service.journal(C1, out.app.id, { cursor }), (e) => e.code === 'APP_JOURNAL_CURSOR' && e.status === 400);
+  }
+  await assert.rejects(env.service.journal(C1, out.app.id, { from: '2026-12-06T00:00:00Z', to: '2026-12-05T00:00:00Z' }), (e) => e.code === 'APP_JOURNAL_RANGE');
+  await assert.rejects(env.service.journal(C1, out.app.id, { from: '2026-08-01T00:00:00Z', to: '2026-12-05T00:00:00Z' }), (e) => e.code === 'APP_JOURNAL_RANGE');
+  await assert.rejects(env.service.journal(C2, out.app.id, {}), (e) => e.code === 'APP_NOT_FOUND');
+});
+
+test('journal : événements (nouveau token, pause et reprise manuelles, pause et reprise du solde, alerte, numéro ajouté et retiré)', async () => {
+  const env = setup({ minutes: 40 });
+  const out = await createDojoo(env);
+  const step = (iso) => env.setNow(at(iso));
+  step('2026-12-05T10:01:00Z'); await env.service.rotateSecret(C1, out.app.id);
+  step('2026-12-05T10:02:00Z'); await env.service.addNumber(C1, out.app.id, String(env.L2));
+  step('2026-12-05T10:03:00Z'); await env.service.suspend(C1, out.app.id);
+  step('2026-12-05T10:04:00Z'); await env.service.resume(C1, out.app.id);
+  env.twilio.subCalls.push(call('CA1', 15 * 60, '2026-12-05T10:04:30Z'));
+  step('2026-12-05T10:05:00Z'); await env.service.syncApps(); // 40 → 25 : alerte
+  env.twilio.subCalls.push(call('CA2', 30 * 60, '2026-12-05T10:05:30Z'));
+  step('2026-12-05T10:06:00Z'); await env.service.syncApps(); // solde à 0, dette 5 : pause
+  env.twilio.subNumbers.push({ sid: 'PNintrus', phoneNumber: '+33100000009' });
+  env.wallet.minutes = 50;
+  step('2026-12-05T10:07:00Z'); await env.service.syncApps(); // dette payée, reprise, numéro intrus retiré
+  const j = await env.service.journal(C1, out.app.id, { from: '2026-12-05T00:00:00Z', to: '2026-12-05T23:00:00Z' });
+  assert.deepEqual(j.events.map((e) => e.type).reverse(), ['created', 'token', 'number_added', 'paused_manual', 'resumed_manual', 'low_balance', 'paused_balance', 'resumed_balance', 'number_removed']);
+  const ev = Object.fromEntries(j.events.map((e) => [e.type, e]));
+  assert.equal(ev.low_balance.minutes, 25);
+  assert.equal(ev.paused_balance.minutes, 5);
+  assert.equal(ev.number_added.phoneNumber, '+33188000004');
+  assert.equal(ev.number_removed.phoneNumber, '+33100000009');
+  assert.ok(!JSON.stringify(j).includes(TOKEN));
+});
+
+test('journal : application d\'avant le journal → création reconstituée ; au plus 200 événements gardés', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  const row = env.ConnectedApp.rows[0];
+  row.events = [];
+  assert.deepEqual((await env.service.journal(C1, out.app.id, {})).events.map((e) => e.type), ['created']);
+  for (let i = 0; i < 210; i += 1) { env.setNow(new Date(Date.UTC(2026, 11, 5, 11, 0, i))); await env.service.suspend(C1, out.app.id); await env.service.resume(C1, out.app.id); }
+  assert.equal(row.events.length, S.MAX_EVENTS);
+});
+
+test('export CSV : toute la période, numéros complets, heure locale, cellules protégées', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  env.ConnectedApp.rows[0].name = 'Dojoo, l\'app';
+  for (let i = 0; i < 5; i += 1) env.twilio.subCalls.push(jcall(`CA${i}`, { duration: '61', startTime: `2026-12-05T12:0${i}:00Z`, endTime: `2026-12-05T12:0${i}:59Z` }));
+  env.twilio.subCalls.push(jcall('CAx', { to: '=HYPERLINK("x")', status: 'failed', duration: '0', startTime: '2026-12-05T13:00:00Z' }));
+  env.setNow(at('2026-12-05T14:00:00Z'));
+  const r = await env.service.journalExport(C1, out.app.id, { from: '2026-12-05T00:00:00Z', to: '2026-12-05T23:00:00Z', tz: 'Europe/Paris' });
+  assert.equal(r.count, 6);
+  assert.equal(r.filename, 'journal-Dojoo-l-app.csv');
+  const lines = r.csv.replace(/^\uFEFF/, '').trim().split('\r\n');
+  assert.equal(lines[0], 'Date et heure;Sens;De;Vers;État;Durée (s);Minutes décomptées;Décompte');
+  assert.equal(lines.length, 7);
+  assert.match(lines[1], /^05\/12\/2026 14:00:00;Sortant;"\+33188000001";"'=HYPERLINK\(""x""\)";Échec;0;0;$/);
+  assert.match(lines[2], /;"\+33763123412";Abouti;61;2;En cours de décompte$/);
+  assert.ok(!r.csv.includes('••••'));
+  const bad = await env.service.journalExport(C1, out.app.id, { tz: 'Pas/UnFuseau' });
+  assert.ok(bad.csv.length > 0);
+});
+
+test('contrôleur : journal et export réservés au titulaire ; export en text/csv sans cache', async () => {
+  let called = 0;
+  const service = new Proxy({}, { get: () => async () => { called += 1; return {}; } });
+  const member = createConnectedAppsController({ guard: guardAs({ userId: 'u2', companyId: C1, role: 'member', isOwner: false }), service });
+  for (const fn of ['journal', 'journalExport']) {
+    const res = resMock();
+    await member[fn]({ params: { id: 'x' }, query: { companyId: C1 } }, res);
+    assert.equal(res.statusCode, 403, fn);
+  }
+  assert.equal(called, 0);
+  const env = setup();
+  const out = await createDojoo(env);
+  const c = createConnectedAppsController({ guard: guardAs({ userId: 'u1', companyId: C1, role: 'owner', isOwner: true }), service: env.service });
+  const res = resMock();
+  await c.journal({ params: { id: out.app.id }, query: { companyId: C1 } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(Object.keys(res.body.data).sort(), ['balanceMinutes', 'calls', 'cursor', 'events', 'usage']);
+  assert.equal(res.headers['Cache-Control'], 'no-store');
+  const resC = resMock();
+  resC.send = (b) => { resC.body = b; return resC; };
+  await c.journalExport({ params: { id: out.app.id }, query: { companyId: C1 } }, resC);
+  assert.equal(resC.statusCode, 200);
+  assert.equal(resC.headers['Content-Type'], 'text/csv; charset=utf-8');
+  assert.match(resC.headers['Content-Disposition'], /^attachment; filename="journal-Dojoo\.csv"$/);
+  assert.equal(resC.headers['Cache-Control'], 'no-store');
+  const resBad = resMock();
+  await c.journal({ params: { id: out.app.id }, query: { companyId: C1, cursor: 'https://evil.example' } }, resBad);
+  assert.equal(resBad.statusCode, 400);
+});
+
+// ---------- e-mails aux couleurs HARX (maquette validée le 07/12/2026) ----------
+test('e-mails : HTML aux couleurs HARX (logo, étiquette, bouton vers le portail, entreprise), texte brut inchangé, jamais sous 14 px', () => {
+  const env = { FRONTEND_BASE_URL: 'https://harx.ai/' };
+  const low = S.appEmail('low_balance', { name: 'Dojoo', available: 26 });
+  assert.equal(low.subject, "HARX – plus que 26 minutes pour l'application Dojoo");
+  assert.ok(!low.text.includes('**'), 'pas de balises dans le texte brut');
+  const html = S.emailHtml(low, { company: 'DIGITAL <ASSURANCE>', env });
+  assert.match(html, /<img src="https:\/\/harx\.ai\/logo_harx\.png"/);
+  assert.match(html, />Solde bas</);
+  assert.match(html, /<b>26 minutes<\/b>/);
+  assert.match(html, /href="https:\/\/harx\.ai\/cloud\/receptionist\/facturation"[^>]*>Recharger mon solde</);
+  assert.match(html, /<b>DIGITAL &lt;ASSURANCE&gt;<\/b>/, 'nom échappé');
+  for (const px of html.matchAll(/font-size:(\d+)px/g)) assert.ok(Number(px[1]) >= 14, `texte à ${px[1]} px`);
+  const removed = S.emailHtml(S.appEmail('number_removed', { name: 'Dojoo', phoneNumber: '+33999000000' }), { env });
+  assert.match(removed, /href="https:\/\/harx\.ai\/cloud\/receptionist\/applications"/);
+  assert.match(removed, /titulaire du compte HARX de votre entreprise/);
+  const paused = S.appEmail('paused', { name: 'Dojoo', owed: 0 });
+  assert.ok(!S.emailHtml(paused, { env: {} }).includes('<a href'), 'sans adresse du portail : pas de bouton');
+  assert.ok(!S.emailHtml(paused, { env }).includes('fff1f2;font-size:15px'), 'sans dette : pas d’encadré');
+  assert.equal(S.emailCtaUrl('billing', { FRONTEND_BASE_URL: 'javascript:alert(1)' }), null);
+  assert.match(S.emailHtml('Bonjour,\n\nTexte'), /<p style="margin:0 0 14px;font-size:16px;">Texte<\/p>/, 'ancien appel conservé');
+});
+
+
+// ---------- facturation postpayée (maquette maquette-postpaid validée le 07/12/2026) ----------
+const DOJOO_CLIENT = { name: 'DOJOO SAS', email: 'Compta@Dojoo.example', country: 'fr', vatNumber: 'FR12 345678901' };
+const postpaid = (extra = {}) => ({ mode: 'postpaid', customer: DOJOO_CLIENT, monthlyCapCents: 30000, atCap: 'pause', ...extra });
+
+test('postpayé : réglages validés, client Stripe enregistré, prix HARX (5 € les 30 min), événement au journal', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await assert.rejects(env.service.setBilling(C1, out.app.id, { mode: 'postpaid', customer: { ...DOJOO_CLIENT, email: 'x' }, monthlyCapCents: 100 }), (e) => e.code === 'APP_BILLING_INVALID' && e.status === 400);
+  await assert.rejects(env.service.setBilling(C1, out.app.id, { mode: 'autre' }), (e) => e.code === 'APP_BILLING_INVALID');
+  const r = await env.service.setBilling(C1, out.app.id, postpaid());
+  assert.equal(r.app.billing.mode, 'postpaid');
+  assert.deepEqual(r.app.billing.customer, { name: 'DOJOO SAS', email: 'compta@dojoo.example', country: 'FR', vatNumber: 'FR12345678901' });
+  assert.equal(r.app.billing.pricePer30Cents, 500);
+  assert.ok(Math.abs(r.app.billing.unitPriceCents - 16.6666666667) < 1e-6);
+  assert.ok(!('stripeCustomerId' in r.app.billing) && !('seenSids' in r.app.billing), 'aucun identifiant interne dans la vue');
+  assert.equal(env.billing.ops[0].op, 'upsertCustomer');
+  assert.equal(env.ConnectedApp.rows[0].billing.stripeCustomerId, 'cus_test1');
+  assert.ok(env.ConnectedApp.rows[0].events.some((e) => e.type === 'billing_postpaid'));
+  // Stripe en échec : réglage refusé, rien d'enregistré de faux.
+  env.billing.failOn = 'upsertCustomer';
+  await assert.rejects(env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 1 })), (e) => e.code === 'APP_BILLING_STRIPE' && e.status === 502);
+  assert.equal(env.ConnectedApp.rows[0].billing.monthlyCapCents, 30000);
+});
+
+test('postpayé : appels comptés par mois sans toucher au solde ; application en pause pour le solde reprise ; idempotent', async () => {
+  const env = setup({ minutes: 0 });
+  const out = await createDojoo(env);
+  await env.service.syncApps(); // solde nul : pause « balance »
+  assert.equal(env.ConnectedApp.rows[0].suspendedReason, 'balance');
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  env.twilio.subCalls.push(call('CA1', 25, '2026-12-05T10:05:00Z'), call('CA2', 61, '2026-12-05T10:06:00Z'));
+  env.setNow(at('2026-12-05T10:07:00Z'));
+  const r = await env.service.syncApps();
+  await env.service.syncApps(); // relecture avec recouvrement : rien compté deux fois
+  const row = env.ConnectedApp.rows[0];
+  assert.equal(r.resumed, 1);
+  assert.deepEqual([row.status, row.suspendedReason], ['active', null]);
+  assert.equal(env.wallet.debits.length, 0, 'le solde de l’entreprise n’est pas touché');
+  assert.deepEqual(P.periodOf(row, '2026-12'), { month: '2026-12', minutes: 3, calls: 2 });
+  const view = (await env.service.list(C1)).apps[0];
+  assert.deepEqual([view.billing.current.minutes, view.billing.current.amountCents], [3, 50]);
+  assert.equal(view.billing.nextInvoiceAt, '2027-01-01T00:00:00.000Z');
+});
+
+test('postpayé : alerte à 80 % (titulaire et client, une fois), pause au plafond, reprise le mois suivant ; « prévenir seulement »', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 1000 })); // 10 € = 60 minutes
+  env.twilio.subCalls.push(call('CA1', 48 * 60, '2026-12-05T10:05:00Z')); // 48 min = 8 € = 80 %
+  env.setNow(at('2026-12-05T10:06:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.mails.length, 2);
+  assert.deepEqual(env.mails.map((m) => m.to), ['titulaire@example.test', 'compta@dojoo.example']);
+  assert.match(env.mails[0].subject, /80 % du plafond mensuel/);
+  assert.match(env.mails[1].html, /contact de facturation de <b>DOJOO SAS<\/b>/);
+  assert.ok(!env.mails[1].html.includes('<a href'), 'pas de bouton vers le portail pour le client');
+  env.twilio.subCalls.push(call('CA2', 12 * 60, '2026-12-05T10:20:00Z')); // 60 min = 10 € : plafond
+  env.setNow(at('2026-12-05T10:21:00Z'));
+  const r = await env.service.syncApps();
+  let row = env.ConnectedApp.rows[0];
+  assert.equal(r.suspended, 1);
+  assert.deepEqual([row.status, row.suspendedReason], ['suspended', 'cap']);
+  assert.equal(env.mails.length, 3);
+  assert.match(env.mails[2].subject, /a atteint son plafond mensuel/);
+  await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_CAP_REACHED');
+  assert.ok(row.events.some((e) => e.type === 'paused_cap'));
+  // Mois suivant : reprise automatique.
+  env.setNow(at('2027-01-01T00:01:00Z'));
+  await env.service.syncApps();
+  row = env.ConnectedApp.rows[0];
+  assert.deepEqual([row.status, row.suspendedReason], ['active', null]);
+  assert.ok(row.events.some((e) => e.type === 'resumed_billing'));
+  // « Prévenir seulement » : jamais de pause au plafond.
+  await env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 100, atCap: 'notify' }));
+  env.twilio.subCalls.push(call('CA3', 30 * 60, '2027-01-01T00:30:00Z'));
+  env.setNow(at('2027-01-01T00:31:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.ConnectedApp.rows[0].status, 'active');
+});
+
+test('postpayé : facture du mois émise le 1er à partir de 2 h (minutes × prix HARX), une seule fois, reprise après un échec', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  env.twilio.subCalls.push(call('CA1', 30 * 60, '2026-12-31T23:59:00Z'));
+  env.setNow(at('2027-01-01T00:30:00Z'));
+  await env.service.syncApps();
+  assert.ok(!env.billing.ops.some((o) => o.op === 'createInvoice'), 'pas avant 02:00');
+  assert.deepEqual(P.periodOf(env.ConnectedApp.rows[0], '2026-12').minutes, 30, 'appel compté au mois de sa fin');
+  env.billing.failOn = 'addLine';
+  env.setNow(at('2027-01-01T02:01:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.ConnectedApp.rows[0].billing.invoices[0].lineAdded, false);
+  env.setNow(at('2027-01-01T02:02:00Z'));
+  const r = await env.service.syncApps();
+  await env.service.syncApps();
+  assert.equal(r.invoices, 1);
+  const ops = env.billing.ops.map((o) => o.op).filter((o) => o !== 'upsertCustomer' && o !== 'fetchInvoice');
+  assert.deepEqual(ops, ['createInvoice', 'addLine', 'addLine', 'finalizeAndSend']);
+  const line = env.billing.ops.find((o) => o.op === 'addLine');
+  assert.deepEqual([line.minutes, line.pricePer30Cents, line.month, line.currency], [30, 500, '2026-12', 'EUR']);
+  const inv = env.ConnectedApp.rows[0].billing.invoices[0];
+  assert.deepEqual([inv.month, inv.status, inv.totalCents, inv.number], ['2026-12', 'open', 500, 'F-in_1']);
+  const view = (await env.service.list(C1)).apps[0].billing.invoices[0];
+  assert.deepEqual([view.month, view.status, view.hostedUrl, view.minutes], ['2026-12', 'open', 'https://pay.example/in_1', 30]);
+  assert.ok(env.ConnectedApp.rows[0].events.some((e) => e.type === 'invoice_sent'));
+});
+
+test('postpayé : facture impayée 15 jours après l’échéance → pause (e-mail) ; payée → reprise', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  env.twilio.subCalls.push(call('CA1', 60, '2026-12-10T10:00:00Z'));
+  env.setNow(at('2026-12-10T10:01:00Z'));
+  await env.service.syncApps();
+  env.setNow(at('2027-01-01T03:00:00Z'));
+  await env.service.syncApps(); // facture émise, échéance 31/01/2027
+  env.setNow(at('2027-02-14T23:59:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.ConnectedApp.rows[0].status, 'active', 'pas avant échéance + 15 jours');
+  env.setNow(at('2027-02-15T00:01:00Z'));
+  await env.service.syncApps();
+  let row = env.ConnectedApp.rows[0];
+  assert.deepEqual([row.status, row.suspendedReason], ['suspended', 'unpaid']);
+  assert.match(env.mails.at(-1).subject, /facture impayée/);
+  await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_UNPAID');
+  env.billing.invoices.get('in_1').status = 'paid';
+  env.setNow(at('2027-02-15T01:10:00Z')); // relue au plus toutes les heures
+  await env.service.syncApps();
+  row = env.ConnectedApp.rows[0];
+  assert.deepEqual([row.status, row.suspendedReason], ['active', null]);
+});
+
+test('postpayé : route PUT /:id/billing réservée au titulaire', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  const res = resMock();
+  const member = createConnectedAppsController({ guard: guardAs({ userId: 'u2', companyId: C1, role: 'member', isOwner: false }), service: env.service });
+  await member.setBilling({ params: { id: out.app.id }, body: { companyId: C1, billing: postpaid() }, query: {} }, res);
+  assert.equal(res.statusCode, 403);
+  const ok = resMock();
+  const owner = createConnectedAppsController({ guard: guardAs({ userId: 'u1', companyId: C1, role: 'owner', isOwner: true }), service: env.service });
+  await owner.setBilling({ params: { id: out.app.id }, body: { companyId: C1, billing: postpaid() }, query: {} }, ok);
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.body.app.billing.mode, 'postpaid');
+});
+
+test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, prix TTC sans taxe ajoutée, clés d’idempotence, prix décimal)', async () => {
+  const calls = [];
+  const stripe = {
+    customers: {
+      create: async (f) => { calls.push(['customers.create', f]); return { id: 'cus_1' }; },
+      update: async (id, f) => { calls.push(['customers.update', id, f]); return { id }; },
+      listTaxIds: async () => ({ data: [] }),
+      createTaxId: async (id, f) => { calls.push(['createTaxId', id, f]); return {}; },
+    },
+    invoices: {
+      create: async (f, o) => { calls.push(['invoices.create', f, o]); return { id: 'in_1', status: 'draft' }; },
+      retrieve: async (id) => ({ id, status: 'draft' }),
+      finalizeInvoice: async (id) => { calls.push(['finalize', id]); return { id, status: 'open' }; },
+      sendInvoice: async (id) => { calls.push(['send', id]); return { id, status: 'open', total: 500, currency: 'eur', number: 'F-1', due_date: 1801440000 }; },
+    },
+    invoiceItems: { create: async (f, o) => { calls.push(['invoiceItems.create', f, o]); return {}; } },
+  };
+  const ops = P.stripeBillingOps(() => stripe);
+  assert.equal(await ops.upsertCustomer({ customerId: null, customer: { name: 'DOJOO SAS', email: 'c@d.example', country: 'FR', vatNumber: 'FR12345678901' }, appId: 'a1', companyId: C1 }), 'cus_1');
+  assert.deepEqual(calls.find((c) => c[0] === 'createTaxId')[2], { type: 'eu_vat', value: 'FR12345678901' });
+  const inv = await ops.createInvoice({ customerId: 'cus_1', month: '2026-12', appId: 'a1', companyId: C1, appName: 'DOJOO', currency: 'EUR', daysUntilDue: 30 });
+  assert.equal(inv.id, 'in_1');
+  const creates = calls.filter((c) => c[0] === 'invoices.create');
+  assert.equal(creates.length, 1, 'une seule création de facture');
+  const [, f, o] = creates[0];
+  assert.deepEqual([f.collection_method, f.days_until_due, f.currency, f.automatic_tax.enabled], ['send_invoice', 30, 'eur', false], 'prix TTC : aucune taxe ajoutée');
+  assert.equal(f.description, "Minutes d'appel DOJOO — décembre 2026");
+  assert.equal(o.idempotencyKey, 'harx-app-invoice-a1-2026-12');
+  await ops.addLine({ customerId: 'cus_1', invoiceId: 'in_1', month: '2026-12', appId: 'a1', appName: 'DOJOO', minutes: 30, pricePer30Cents: 500, currency: 'EUR' });
+  const item = calls.find((c) => c[0] === 'invoiceItems.create');
+  assert.deepEqual([item[1].quantity, item[1].unit_amount_decimal, item[1].invoice, item[2].idempotencyKey], [30, '16.6666666667', 'in_1', 'harx-app-invoice-line-a1-2026-12']);
+  const sent = await ops.finalizeAndSend('in_1');
+  assert.deepEqual(calls.slice(-2).map((c) => c[0]), ['finalize', 'send']);
+  assert.equal(P.invoiceFields(sent).totalCents, 500);
+  assert.equal(P.amountCents(147), 2450, '147 min = 24,50 €');
 });
