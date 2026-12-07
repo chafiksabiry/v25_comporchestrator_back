@@ -397,6 +397,8 @@ test('passage : solde épuisé pendant un appel → l\'appel va au bout, dette, 
   assert.equal(env.mails.length, 1);
   assert.match(env.mails[0].subject, /en pause/);
   assert.match(env.mails[0].text, /4 minutes consommées au-delà du solde/);
+  assert.match(env.mails[0].html, /<b>NIPUX EXPERTS<\/b>/, 'HTML aux couleurs HARX, nom de l’entreprise');
+  assert.match(env.mails[0].html, /<b>4 minutes<\/b>|4 minutes consommées/);
   // « Reprendre » refusé tant que le solde est nul ou la dette impayée.
   await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_NO_BALANCE' && e.status === 409 && e.extra.owedMinutes === 4);
   // Recharge partielle (3) : dette ramenée à 1, toujours en pause.
@@ -756,3 +758,27 @@ test('contrôleur : journal et export réservés au titulaire ; export en text/c
   await c.journal({ params: { id: out.app.id }, query: { companyId: C1, cursor: 'https://evil.example' } }, resBad);
   assert.equal(resBad.statusCode, 400);
 });
+
+// ---------- e-mails aux couleurs HARX (maquette validée le 07/12/2026) ----------
+test('e-mails : HTML aux couleurs HARX (logo, étiquette, bouton vers le portail, entreprise), texte brut inchangé, jamais sous 14 px', () => {
+  const env = { FRONTEND_BASE_URL: 'https://harx.ai/' };
+  const low = S.appEmail('low_balance', { name: 'Dojoo', available: 26 });
+  assert.equal(low.subject, "HARX – plus que 26 minutes pour l'application Dojoo");
+  assert.ok(!low.text.includes('**'), 'pas de balises dans le texte brut');
+  const html = S.emailHtml(low, { company: 'DIGITAL <ASSURANCE>', env });
+  assert.match(html, /<img src="https:\/\/harx\.ai\/logo_harx\.png"/);
+  assert.match(html, />Solde bas</);
+  assert.match(html, /<b>26 minutes<\/b>/);
+  assert.match(html, /href="https:\/\/harx\.ai\/cloud\/receptionist\/facturation"[^>]*>Recharger mon solde</);
+  assert.match(html, /<b>DIGITAL &lt;ASSURANCE&gt;<\/b>/, 'nom échappé');
+  for (const px of html.matchAll(/font-size:(\d+)px/g)) assert.ok(Number(px[1]) >= 14, `texte à ${px[1]} px`);
+  const removed = S.emailHtml(S.appEmail('number_removed', { name: 'Dojoo', phoneNumber: '+33999000000' }), { env });
+  assert.match(removed, /href="https:\/\/harx\.ai\/cloud\/receptionist\/applications"/);
+  assert.match(removed, /titulaire du compte HARX de votre entreprise/);
+  const paused = S.appEmail('paused', { name: 'Dojoo', owed: 0 });
+  assert.ok(!S.emailHtml(paused, { env: {} }).includes('<a href'), 'sans adresse du portail : pas de bouton');
+  assert.ok(!S.emailHtml(paused, { env }).includes('fff1f2;font-size:15px'), 'sans dette : pas d’encadré');
+  assert.equal(S.emailCtaUrl('billing', { FRONTEND_BASE_URL: 'javascript:alert(1)' }), null);
+  assert.match(S.emailHtml('Bonjour,\n\nTexte'), /<p style="margin:0 0 14px;font-size:16px;">Texte<\/p>/, 'ancien appel conservé');
+});
+
