@@ -140,7 +140,7 @@ function fakeBilling() {
   b.api = {
     upsertCustomer: async (args) => { note('upsertCustomer', args); return args.customerId || 'cus_test1'; },
     createInvoice: async (args) => { note('createInvoice', args); b.n += 1; const inv = { id: `in_${b.n}`, status: 'draft', total: 0, currency: 'eur', lines: [] }; b.invoices.set(inv.id, inv); return view(inv); },
-    addLine: async (args) => { note('addLine', args); const inv = b.invoices.get(args.invoiceId); inv.lines.push(args); inv.total = P.amountCents(args.minutes, args.pricePer30Cents); },
+    addLine: async (args) => { note('addLine', args); const inv = b.invoices.get(args.invoiceId); inv.lines.push(args); inv.total = args.amountCents; },
     finalizeAndSend: async (id) => {
       note('finalizeAndSend', { id });
       const inv = b.invoices.get(id);
@@ -153,6 +153,9 @@ function fakeBilling() {
 }
 
 function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:00Z'), minutes = 100 } = {}) {
+  // Taux BCE simulé : 1 € = 1,3 $ (le prix de vente en centimes d'euro vaut alors le coût Twilio en cents de dollar).
+  const fx = { rate: { usdPerEur: 1.3, date: '2026-12-04' }, fail: false, calls: 0 };
+  fx.api = { usdPerEur: async () => { fx.calls += 1; if (fx.fail) throw new Error('BCE indisponible'); return fx.rate; } };
   const ConnectedApp = collection('apps', { asDocs: true });
   const PhoneNumber = collection('lines');
   const L1 = new mongoose.Types.ObjectId();
@@ -177,11 +180,12 @@ function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:
     ownerEmail: async () => 'titulaire@example.test',
     sendEmail: async (m) => { mails.push(m); return true; },
     billing: billing.api,
+    fx: fx.api,
     concurrency: 2,
     now: () => clock,
     log,
   });
-  return { service, twilio, ConnectedApp, PhoneNumber, L1, L2, LT, logs, wallet, mails, billing, setNow: (d) => { clock = d; } };
+  return { service, twilio, ConnectedApp, PhoneNumber, L1, L2, LT, logs, wallet, mails, billing, fx, setNow: (d) => { clock = d; } };
 }
 const at = (iso) => new Date(iso);
 const createDojoo = (env) => env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
@@ -360,7 +364,7 @@ test('ajout d\'un numéro : autre dossier → nouveau clone, adresse apparue ave
 });
 
 // ---------- passage périodique ----------
-const call = (sid, seconds, endIso) => ({ sid, duration: String(seconds), endTime: endIso });
+const call = (sid, seconds, endIso, price = null) => ({ sid, duration: String(seconds), endTime: endIso, price, priceUnit: 'USD' });
 
 test('passage : appels décomptés (1 minute entamée = 1 minute), entrants comme sortants, débit idempotent par appel', async () => {
   const env = setup({ minutes: 100 });
@@ -810,7 +814,7 @@ test('e-mails : HTML aux couleurs HARX (logo, étiquette, bouton vers le portail
 const DOJOO_CLIENT = { name: 'DOJOO SAS', email: 'Compta@Dojoo.example', country: 'fr', vatNumber: 'FR12 345678901' };
 const postpaid = (extra = {}) => ({ mode: 'postpaid', customer: DOJOO_CLIENT, monthlyCapCents: 30000, atCap: 'pause', ...extra });
 
-test('postpayé : réglages validés, client Stripe enregistré, prix HARX (5 € les 30 min), événement au journal', async () => {
+test('postpayé : réglages validés, client Stripe enregistré, calcul « coût × 1,3 », événement au journal', async () => {
   const env = setup();
   const out = await createDojoo(env);
   await assert.rejects(env.service.setBilling(C1, out.app.id, { mode: 'postpaid', customer: { ...DOJOO_CLIENT, email: 'x' }, monthlyCapCents: 100 }), (e) => e.code === 'APP_BILLING_INVALID' && e.status === 400);
@@ -818,8 +822,8 @@ test('postpayé : réglages validés, client Stripe enregistré, prix HARX (5 �
   const r = await env.service.setBilling(C1, out.app.id, postpaid());
   assert.equal(r.app.billing.mode, 'postpaid');
   assert.deepEqual(r.app.billing.customer, { name: 'DOJOO SAS', email: 'compta@dojoo.example', country: 'FR', vatNumber: 'FR12345678901' });
-  assert.equal(r.app.billing.pricePer30Cents, 500);
-  assert.ok(Math.abs(r.app.billing.unitPriceCents - 16.6666666667) < 1e-6);
+  assert.ok(!('pricePer30Cents' in r.app.billing) && !('unitPriceCents' in r.app.billing), 'plus de tarif à la tranche de 30 min');
+  assert.equal(env.ConnectedApp.rows[0].billing.pricing, 'cost_x1.3');
   assert.ok(!('stripeCustomerId' in r.app.billing) && !('seenSids' in r.app.billing), 'aucun identifiant interne dans la vue');
   assert.equal(env.billing.ops[0].op, 'upsertCustomer');
   assert.equal(env.ConnectedApp.rows[0].billing.stripeCustomerId, 'cus_test1');
@@ -836,7 +840,7 @@ test('postpayé : appels comptés par mois sans toucher au solde ; application e
   await env.service.syncApps(); // solde nul : pause « balance »
   assert.equal(env.ConnectedApp.rows[0].suspendedReason, 'balance');
   await env.service.setBilling(C1, out.app.id, postpaid());
-  env.twilio.subCalls.push(call('CA1', 25, '2026-12-05T10:05:00Z'), call('CA2', 61, '2026-12-05T10:06:00Z'));
+  env.twilio.subCalls.push(call('CA1', 25, '2026-12-05T10:05:00Z', '-0.04040'), call('CA2', 61, '2026-12-05T10:06:00Z', '-0.08080'));
   env.setNow(at('2026-12-05T10:07:00Z'));
   const r = await env.service.syncApps();
   await env.service.syncApps(); // relecture avec recouvrement : rien compté deux fois
@@ -844,17 +848,18 @@ test('postpayé : appels comptés par mois sans toucher au solde ; application e
   assert.equal(r.resumed, 1);
   assert.deepEqual([row.status, row.suspendedReason], ['active', null]);
   assert.equal(env.wallet.debits.length, 0, 'le solde de l’entreprise n’est pas touché');
-  assert.deepEqual(P.periodOf(row, '2026-12'), { month: '2026-12', minutes: 3, calls: 2 });
+  assert.deepEqual(P.periodOf(row, '2026-12'), { month: '2026-12', minutes: 3, calls: 2, costMicroUsd: 121200 });
   const view = (await env.service.list(C1)).apps[0];
-  assert.deepEqual([view.billing.current.minutes, view.billing.current.amountCents], [3, 50]);
+  // 0,1212 $ × 1,3 / 1,3 = 12 centimes ; 4 c la minute en moyenne.
+  assert.deepEqual([view.billing.current.minutes, view.billing.current.amountCents, view.billing.current.avgMinuteCents, view.billing.current.pendingCalls], [3, 12, 4, 0]);
   assert.equal(view.billing.nextInvoiceAt, '2027-01-01T00:00:00.000Z');
 });
 
 test('postpayé : alerte à 80 % (titulaire et client, une fois), pause au plafond, reprise le mois suivant ; « prévenir seulement »', async () => {
   const env = setup();
   const out = await createDojoo(env);
-  await env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 1000 })); // 10 € = 60 minutes
-  env.twilio.subCalls.push(call('CA1', 48 * 60, '2026-12-05T10:05:00Z')); // 48 min = 8 € = 80 %
+  await env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 1000 })); // plafond 10 €
+  env.twilio.subCalls.push(call('CA1', 48 * 60, '2026-12-05T10:05:00Z', '-8.00')); // 8 $ × 1,3 / 1,3 = 8 € = 80 %
   env.setNow(at('2026-12-05T10:06:00Z'));
   await env.service.syncApps();
   assert.equal(env.mails.length, 2);
@@ -862,7 +867,7 @@ test('postpayé : alerte à 80 % (titulaire et client, une fois), pause au plafo
   assert.match(env.mails[0].subject, /80 % du plafond mensuel/);
   assert.match(env.mails[1].html, /contact de facturation de <b>DOJOO SAS<\/b>/);
   assert.ok(!env.mails[1].html.includes('<a href'), 'pas de bouton vers le portail pour le client');
-  env.twilio.subCalls.push(call('CA2', 12 * 60, '2026-12-05T10:20:00Z')); // 60 min = 10 € : plafond
+  env.twilio.subCalls.push(call('CA2', 12 * 60, '2026-12-05T10:20:00Z', '-2.00')); // 10 € : plafond
   env.setNow(at('2026-12-05T10:21:00Z'));
   const r = await env.service.syncApps();
   let row = env.ConnectedApp.rows[0];
@@ -880,22 +885,23 @@ test('postpayé : alerte à 80 % (titulaire et client, une fois), pause au plafo
   assert.ok(row.events.some((e) => e.type === 'resumed_billing'));
   // « Prévenir seulement » : jamais de pause au plafond.
   await env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 100, atCap: 'notify' }));
-  env.twilio.subCalls.push(call('CA3', 30 * 60, '2027-01-01T00:30:00Z'));
+  env.twilio.subCalls.push(call('CA3', 30 * 60, '2027-01-01T00:30:00Z', '-1.00'));
   env.setNow(at('2027-01-01T00:31:00Z'));
   await env.service.syncApps();
   assert.equal(env.ConnectedApp.rows[0].status, 'active');
 });
 
-test('postpayé : facture du mois émise le 1er à partir de 2 h (minutes × prix HARX), une seule fois, reprise après un échec', async () => {
+test('postpayé : facture du mois émise le 1er à partir de 2 h (coût × 1,3 au taux BCE du jour), une seule fois, reprise après un échec', async () => {
   const env = setup();
   const out = await createDojoo(env);
   await env.service.setBilling(C1, out.app.id, postpaid());
-  env.twilio.subCalls.push(call('CA1', 30 * 60, '2026-12-31T23:59:00Z'));
+  env.twilio.subCalls.push(call('CA1', 30 * 60, '2026-12-31T23:59:00Z', '-5.00'));
   env.setNow(at('2027-01-01T00:30:00Z'));
   await env.service.syncApps();
   assert.ok(!env.billing.ops.some((o) => o.op === 'createInvoice'), 'pas avant 02:00');
   assert.deepEqual(P.periodOf(env.ConnectedApp.rows[0], '2026-12').minutes, 30, 'appel compté au mois de sa fin');
   env.billing.failOn = 'addLine';
+  env.fx.rate = { usdPerEur: 1.0865, date: '2026-12-31' }; // taux du jour de la facture
   env.setNow(at('2027-01-01T02:01:00Z'));
   await env.service.syncApps();
   assert.equal(env.ConnectedApp.rows[0].billing.invoices[0].lineAdded, false);
@@ -906,9 +912,11 @@ test('postpayé : facture du mois émise le 1er à partir de 2 h (minutes × pri
   const ops = env.billing.ops.map((o) => o.op).filter((o) => o !== 'upsertCustomer' && o !== 'fetchInvoice');
   assert.deepEqual(ops, ['createInvoice', 'addLine', 'addLine', 'finalizeAndSend']);
   const line = env.billing.ops.find((o) => o.op === 'addLine');
-  assert.deepEqual([line.minutes, line.pricePer30Cents, line.month, line.currency], [30, 500, '2026-12', 'EUR']);
+  // 5 $ × 1,3 / 1,0865 = 5,98 €.
+  assert.deepEqual([line.minutes, line.amountCents, line.month, line.currency], [30, 598, '2026-12', 'EUR']);
   const inv = env.ConnectedApp.rows[0].billing.invoices[0];
-  assert.deepEqual([inv.month, inv.status, inv.totalCents, inv.number], ['2026-12', 'open', 500, 'F-in_1']);
+  assert.deepEqual([inv.month, inv.status, inv.totalCents, inv.number], ['2026-12', 'open', 598, 'F-in_1']);
+  assert.deepEqual([inv.costMicroUsd, inv.fxRate, inv.fxDate, inv.amountCents], [5000000, 1.0865, '2026-12-31', 598]);
   const view = (await env.service.list(C1)).apps[0].billing.invoices[0];
   assert.deepEqual([view.month, view.status, view.hostedUrl, view.minutes], ['2026-12', 'open', 'https://pay.example/in_1', 30]);
   assert.ok(env.ConnectedApp.rows[0].events.some((e) => e.type === 'invoice_sent'));
@@ -918,7 +926,7 @@ test('postpayé : facture impayée 15 jours après l’échéance → pause (e-m
   const env = setup();
   const out = await createDojoo(env);
   await env.service.setBilling(C1, out.app.id, postpaid());
-  env.twilio.subCalls.push(call('CA1', 60, '2026-12-10T10:00:00Z'));
+  env.twilio.subCalls.push(call('CA1', 60, '2026-12-10T10:00:00Z', '-0.04040'));
   env.setNow(at('2026-12-10T10:01:00Z'));
   await env.service.syncApps();
   env.setNow(at('2027-01-01T03:00:00Z'));
@@ -953,7 +961,7 @@ test('postpayé : route PUT /:id/billing réservée au titulaire', async () => {
   assert.equal(ok.body.app.billing.mode, 'postpaid');
 });
 
-test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, prix TTC sans taxe ajoutée, clés d’idempotence, prix décimal)', async () => {
+test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, prix TTC sans taxe ajoutée, clés d’idempotence, montant en euros)', async () => {
   const calls = [];
   const stripe = {
     customers: {
@@ -979,13 +987,96 @@ test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, prix TT
   assert.equal(creates.length, 1, 'une seule création de facture');
   const [, f, o] = creates[0];
   assert.deepEqual([f.collection_method, f.days_until_due, f.currency, f.automatic_tax.enabled], ['send_invoice', 30, 'eur', false], 'prix TTC : aucune taxe ajoutée');
-  assert.equal(f.description, "Minutes d'appel DOJOO — décembre 2026");
+  assert.equal(f.description, 'Appels DOJOO — décembre 2026');
   assert.equal(o.idempotencyKey, 'harx-app-invoice-a1-2026-12');
-  await ops.addLine({ customerId: 'cus_1', invoiceId: 'in_1', month: '2026-12', appId: 'a1', appName: 'DOJOO', minutes: 30, pricePer30Cents: 500, currency: 'EUR' });
+  await ops.addLine({ customerId: 'cus_1', invoiceId: 'in_1', month: '2026-12', appId: 'a1', appName: 'DOJOO', minutes: 186, amountCents: 899, currency: 'EUR' });
   const item = calls.find((c) => c[0] === 'invoiceItems.create');
-  assert.deepEqual([item[1].quantity, item[1].unit_amount_decimal, item[1].invoice, item[2].idempotencyKey], [30, '16.6666666667', 'in_1', 'harx-app-invoice-line-a1-2026-12']);
+  assert.deepEqual([item[1].amount, item[1].currency, item[1].invoice, item[2].idempotencyKey], [899, 'eur', 'in_1', 'harx-app-invoice-line-a1-2026-12-v2']);
+  assert.equal(item[1].description, 'Appels DOJOO — décembre 2026 (186 min)');
+  assert.ok(!('quantity' in item[1]) && !('unit_amount_decimal' in item[1]), 'ni prix unitaire ni coefficient sur la facture');
   const sent = await ops.finalizeAndSend('in_1');
   assert.deepEqual(calls.slice(-2).map((c) => c[0]), ['finalize', 'send']);
   assert.equal(P.invoiceFields(sent).totalCents, 500);
-  assert.equal(P.amountCents(147), 2450, '147 min = 24,50 €');
+  assert.equal(P.eurCents(7514400, 1.0865), 899, 'coût Twilio de décembre (7,5144 $) × 1,3 au taux 1,0865 = 8,99 €');
+  assert.equal(P.eurCents(1000, null), null, 'sans taux, pas de montant');
+});
+
+test('postpayé : appel sans prix Twilio attendu (mois non facturé tant qu’il manque), compté dès que le prix arrive ; 24 h → coût moyen', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  env.twilio.subCalls.push(call('CA1', 120, '2026-12-31T23:00:00Z', '-0.08080'), call('CA2', 60, '2026-12-31T23:50:00Z'));
+  env.setNow(at('2026-12-31T23:55:00Z'));
+  await env.service.syncApps();
+  let row = env.ConnectedApp.rows[0];
+  assert.deepEqual(P.periodOf(row, '2026-12'), { month: '2026-12', minutes: 2, calls: 1, costMicroUsd: 80800 });
+  assert.equal(row.billing.unpricedCount, 1);
+  let view = (await env.service.list(C1)).apps[0].billing.current;
+  assert.equal(view.pendingCalls, 1);
+  // Le 1er à 3 h : le mois attend encore le prix de CA2.
+  env.setNow(at('2027-01-01T03:00:00Z'));
+  await env.service.syncApps();
+  assert.ok(!env.billing.ops.some((o) => o.op === 'createInvoice'), 'facture retenue tant qu’un appel du mois n’a pas de prix');
+  // Le prix arrive : compté une seule fois, facture émise.
+  env.twilio.subCalls[1].price = '-0.04040';
+  env.setNow(at('2027-01-01T03:05:00Z'));
+  await env.service.syncApps();
+  await env.service.syncApps();
+  row = env.ConnectedApp.rows[0];
+  assert.deepEqual(P.periodOf(row, '2026-12'), { month: '2026-12', minutes: 3, calls: 2, costMicroUsd: 121200 });
+  assert.equal(row.billing.unpricedCount, 0);
+  assert.equal(env.billing.ops.filter((o) => o.op === 'createInvoice').length, 1);
+  assert.equal(env.billing.ops.find((o) => o.op === 'addLine').amountCents, 12);
+
+  // Toujours sans prix après 24 h : compté au coût moyen de la minute du mois.
+  env.twilio.subCalls.push(call('CA3', 120, '2027-01-02T10:00:00Z', '-0.40000'), call('CA4', 60, '2027-01-02T10:10:00Z'));
+  env.setNow(at('2027-01-02T10:15:00Z'));
+  await env.service.syncApps();
+  assert.equal(P.periodOf(env.ConnectedApp.rows[0], '2027-01').calls, 1);
+  env.setNow(at('2027-01-03T10:11:00Z'));
+  await env.service.syncApps();
+  row = env.ConnectedApp.rows[0];
+  assert.deepEqual(P.periodOf(row, '2027-01'), { month: '2027-01', minutes: 3, calls: 2, costMicroUsd: 600000 });
+  assert.equal(row.billing.unpricedCount, 0);
+});
+
+test('postpayé : mois non facturés recomptés au coût × 1,3 (ancien calcul), sans compter deux fois l’usage', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  const row = env.ConnectedApp.rows[0];
+  // État laissé par l'ancien calcul (tranche de 30 min) : 3 minutes comptées sans coût.
+  Object.assign(row.billing, { pricing: null, periods: [{ month: '2026-12', minutes: 3, calls: 2 }], seenSids: ['CA1', 'CA2'] });
+  row.usage = { month: '2026-12', minutes: 3, calls: 2 };
+  row.usageCursor = at('2026-12-05T10:06:00Z');
+  env.twilio.subCalls.push(call('CA1', 25, '2026-12-05T10:05:00Z', '-0.04040'), call('CA2', 61, '2026-12-05T10:06:00Z', '-0.08080'));
+  env.setNow(at('2026-12-05T10:07:00Z'));
+  await env.service.syncApps();
+  await env.service.syncApps();
+  assert.equal(row.billing.pricing, 'cost_x1.3');
+  assert.deepEqual(P.periodOf(row, '2026-12'), { month: '2026-12', minutes: 3, calls: 2, costMicroUsd: 121200 });
+  assert.deepEqual([row.usage.minutes, row.usage.calls], [3, 2], 'usage général inchangé');
+  assert.deepEqual([...row.billing.repriceSids], []);
+});
+
+test('postpayé : taux BCE indisponible → estimation au dernier taux connu, facture reportée ; jamais de coût Twilio, de coefficient ni de taux dans la vue', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  env.twilio.subCalls.push(call('CA1', 60, '2026-12-10T10:00:00Z', '-0.04040'));
+  env.setNow(at('2026-12-10T10:01:00Z'));
+  await env.service.syncApps();
+  env.fx.fail = true;
+  env.setNow(at('2027-01-01T03:00:00Z'));
+  await env.service.syncApps();
+  assert.ok(!env.billing.ops.some((o) => o.op === 'createInvoice'), 'pas de facture sans le taux du jour');
+  assert.equal(env.ConnectedApp.rows[0].billing.fx.usdPerEur, 1.3, 'dernier taux connu gardé');
+  env.fx.fail = false;
+  env.fx.rate = { usdPerEur: 1.0865, date: '2026-12-31' };
+  env.setNow(at('2027-01-01T04:00:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.billing.ops.filter((o) => o.op === 'createInvoice').length, 1);
+  const view = (await env.service.list(C1)).apps[0].billing;
+  const text = JSON.stringify(view);
+  for (const banned of ['twilio', 'Twilio', 'usdPerEur', 'fxRate', 'costMicro', 'USD', '1.3', 'markup', 'pricing']) assert.ok(!text.includes(banned), `« ${banned} » absent de la vue`);
 });
