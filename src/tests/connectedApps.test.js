@@ -14,6 +14,7 @@ process.env.TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID || 'ACtest';
 process.env.TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN || 'x';
 
 const S = await import('../services/connectedApps.js');
+const P = await import('../services/connectedAppsPostpaid.js');
 const { createConnectedAppsController } = await import('../controllers/connectedAppsController.js');
 const { guardCompanyAccess } = await import('../middleware/companyGuard.js');
 const { listLinesFor } = await import('../services/phoneNumberList.js');
@@ -131,6 +132,26 @@ function fakeWallet(minutes = 100) {
   return w;
 }
 
+// ---------- Stripe simulé (factures postpayées) ----------
+function fakeBilling() {
+  const b = { ops: [], invoices: new Map(), failOn: null, n: 0 };
+  const note = (op, args) => { b.ops.push({ op, ...args }); if (b.failOn === op) { b.failOn = null; throw new Error(`échec simulé ${op}`); } };
+  const view = (inv) => ({ ...inv });
+  b.api = {
+    upsertCustomer: async (args) => { note('upsertCustomer', args); return args.customerId || 'cus_test1'; },
+    createInvoice: async (args) => { note('createInvoice', args); b.n += 1; const inv = { id: `in_${b.n}`, status: 'draft', total: 0, currency: 'eur', lines: [] }; b.invoices.set(inv.id, inv); return view(inv); },
+    addLine: async (args) => { note('addLine', args); const inv = b.invoices.get(args.invoiceId); inv.lines.push(args); inv.total = P.amountCents(args.minutes, args.pricePer30Cents); },
+    finalizeAndSend: async (id) => {
+      note('finalizeAndSend', { id });
+      const inv = b.invoices.get(id);
+      Object.assign(inv, { status: 'open', number: `F-${id}`, due_date: Math.floor(Date.UTC(2027, 0, 31) / 1000), hosted_invoice_url: `https://pay.example/${id}`, invoice_pdf: `https://pay.example/${id}.pdf` });
+      return view(inv);
+    },
+    fetchInvoice: async (id) => { note('fetchInvoice', { id }); return view(b.invoices.get(id)); },
+  };
+  return b;
+}
+
 function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:00Z'), minutes = 100 } = {}) {
   const ConnectedApp = collection('apps', { asDocs: true });
   const PhoneNumber = collection('lines');
@@ -147,6 +168,7 @@ function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:
   const log = { log: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) };
   const wallet = fakeWallet(minutes);
   const mails = [];
+  const billing = fakeBilling();
   const service = S.createConnectedAppsService({
     twilio: async () => twilio.ops,
     models: async () => ({ ConnectedApp, PhoneNumber }),
@@ -154,11 +176,12 @@ function setup({ twilio = fakeTwilio(), lines, now = new Date('2026-12-05T10:00:
     wallet: wallet.api,
     ownerEmail: async () => 'titulaire@example.test',
     sendEmail: async (m) => { mails.push(m); return true; },
+    billing: billing.api,
     concurrency: 2,
     now: () => clock,
     log,
   });
-  return { service, twilio, ConnectedApp, PhoneNumber, L1, L2, LT, logs, wallet, mails, setNow: (d) => { clock = d; } };
+  return { service, twilio, ConnectedApp, PhoneNumber, L1, L2, LT, logs, wallet, mails, billing, setNow: (d) => { clock = d; } };
 }
 const at = (iso) => new Date(iso);
 const createDojoo = (env) => env.service.create({ companyId: C1, name: 'Dojoo', phoneNumberId: String(env.L1), createdBy: 'u1' });
@@ -178,7 +201,7 @@ test('création : sous-compte → clone du dossier → adresse du clone → dép
   assert.equal(c.updateNumber.fields.voiceUrl, '');
   // Réponse : token une fois ; vue conforme au contrat.
   assert.equal(out.authToken, `${TOKEN}-1`);
-  assert.deepEqual(Object.keys(out.app).sort(), ['accountSid', 'createdAt', 'id', 'name', 'numbers', 'owedMinutes', 'phoneNumber', 'status', 'suspendedReason', 'usage'].sort());
+  assert.deepEqual(Object.keys(out.app).sort(), ['accountSid', 'billing', 'createdAt', 'id', 'name', 'numbers', 'owedMinutes', 'phoneNumber', 'status', 'suspendedReason', 'usage'].sort());
   assert.equal(out.app.accountSid, SUB);
   assert.equal(out.app.status, 'active');
   assert.equal(out.app.suspendedReason, null);
@@ -782,3 +805,187 @@ test('e-mails : HTML aux couleurs HARX (logo, étiquette, bouton vers le portail
   assert.match(S.emailHtml('Bonjour,\n\nTexte'), /<p style="margin:0 0 14px;font-size:16px;">Texte<\/p>/, 'ancien appel conservé');
 });
 
+
+// ---------- facturation postpayée (maquette maquette-postpaid validée le 07/12/2026) ----------
+const DOJOO_CLIENT = { name: 'DOJOO SAS', email: 'Compta@Dojoo.example', country: 'fr', vatNumber: 'FR12 345678901' };
+const postpaid = (extra = {}) => ({ mode: 'postpaid', customer: DOJOO_CLIENT, monthlyCapCents: 30000, atCap: 'pause', ...extra });
+
+test('postpayé : réglages validés, client Stripe enregistré, prix HARX (5 € les 30 min), événement au journal', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await assert.rejects(env.service.setBilling(C1, out.app.id, { mode: 'postpaid', customer: { ...DOJOO_CLIENT, email: 'x' }, monthlyCapCents: 100 }), (e) => e.code === 'APP_BILLING_INVALID' && e.status === 400);
+  await assert.rejects(env.service.setBilling(C1, out.app.id, { mode: 'autre' }), (e) => e.code === 'APP_BILLING_INVALID');
+  const r = await env.service.setBilling(C1, out.app.id, postpaid());
+  assert.equal(r.app.billing.mode, 'postpaid');
+  assert.deepEqual(r.app.billing.customer, { name: 'DOJOO SAS', email: 'compta@dojoo.example', country: 'FR', vatNumber: 'FR12345678901' });
+  assert.equal(r.app.billing.pricePer30Cents, 500);
+  assert.ok(Math.abs(r.app.billing.unitPriceCents - 16.6666666667) < 1e-6);
+  assert.ok(!('stripeCustomerId' in r.app.billing) && !('seenSids' in r.app.billing), 'aucun identifiant interne dans la vue');
+  assert.equal(env.billing.ops[0].op, 'upsertCustomer');
+  assert.equal(env.ConnectedApp.rows[0].billing.stripeCustomerId, 'cus_test1');
+  assert.ok(env.ConnectedApp.rows[0].events.some((e) => e.type === 'billing_postpaid'));
+  // Stripe en échec : réglage refusé, rien d'enregistré de faux.
+  env.billing.failOn = 'upsertCustomer';
+  await assert.rejects(env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 1 })), (e) => e.code === 'APP_BILLING_STRIPE' && e.status === 502);
+  assert.equal(env.ConnectedApp.rows[0].billing.monthlyCapCents, 30000);
+});
+
+test('postpayé : appels comptés par mois sans toucher au solde ; application en pause pour le solde reprise ; idempotent', async () => {
+  const env = setup({ minutes: 0 });
+  const out = await createDojoo(env);
+  await env.service.syncApps(); // solde nul : pause « balance »
+  assert.equal(env.ConnectedApp.rows[0].suspendedReason, 'balance');
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  env.twilio.subCalls.push(call('CA1', 25, '2026-12-05T10:05:00Z'), call('CA2', 61, '2026-12-05T10:06:00Z'));
+  env.setNow(at('2026-12-05T10:07:00Z'));
+  const r = await env.service.syncApps();
+  await env.service.syncApps(); // relecture avec recouvrement : rien compté deux fois
+  const row = env.ConnectedApp.rows[0];
+  assert.equal(r.resumed, 1);
+  assert.deepEqual([row.status, row.suspendedReason], ['active', null]);
+  assert.equal(env.wallet.debits.length, 0, 'le solde de l’entreprise n’est pas touché');
+  assert.deepEqual(P.periodOf(row, '2026-12'), { month: '2026-12', minutes: 3, calls: 2 });
+  const view = (await env.service.list(C1)).apps[0];
+  assert.deepEqual([view.billing.current.minutes, view.billing.current.amountCents], [3, 50]);
+  assert.equal(view.billing.nextInvoiceAt, '2027-01-01T00:00:00.000Z');
+});
+
+test('postpayé : alerte à 80 % (titulaire et client, une fois), pause au plafond, reprise le mois suivant ; « prévenir seulement »', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 1000 })); // 10 € = 60 minutes
+  env.twilio.subCalls.push(call('CA1', 48 * 60, '2026-12-05T10:05:00Z')); // 48 min = 8 € = 80 %
+  env.setNow(at('2026-12-05T10:06:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.mails.length, 2);
+  assert.deepEqual(env.mails.map((m) => m.to), ['titulaire@example.test', 'compta@dojoo.example']);
+  assert.match(env.mails[0].subject, /80 % du plafond mensuel/);
+  assert.match(env.mails[1].html, /contact de facturation de <b>DOJOO SAS<\/b>/);
+  assert.ok(!env.mails[1].html.includes('<a href'), 'pas de bouton vers le portail pour le client');
+  env.twilio.subCalls.push(call('CA2', 12 * 60, '2026-12-05T10:20:00Z')); // 60 min = 10 € : plafond
+  env.setNow(at('2026-12-05T10:21:00Z'));
+  const r = await env.service.syncApps();
+  let row = env.ConnectedApp.rows[0];
+  assert.equal(r.suspended, 1);
+  assert.deepEqual([row.status, row.suspendedReason], ['suspended', 'cap']);
+  assert.equal(env.mails.length, 3);
+  assert.match(env.mails[2].subject, /a atteint son plafond mensuel/);
+  await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_CAP_REACHED');
+  assert.ok(row.events.some((e) => e.type === 'paused_cap'));
+  // Mois suivant : reprise automatique.
+  env.setNow(at('2027-01-01T00:01:00Z'));
+  await env.service.syncApps();
+  row = env.ConnectedApp.rows[0];
+  assert.deepEqual([row.status, row.suspendedReason], ['active', null]);
+  assert.ok(row.events.some((e) => e.type === 'resumed_billing'));
+  // « Prévenir seulement » : jamais de pause au plafond.
+  await env.service.setBilling(C1, out.app.id, postpaid({ monthlyCapCents: 100, atCap: 'notify' }));
+  env.twilio.subCalls.push(call('CA3', 30 * 60, '2027-01-01T00:30:00Z'));
+  env.setNow(at('2027-01-01T00:31:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.ConnectedApp.rows[0].status, 'active');
+});
+
+test('postpayé : facture du mois émise le 1er à partir de 2 h (minutes × prix HARX), une seule fois, reprise après un échec', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  env.twilio.subCalls.push(call('CA1', 30 * 60, '2026-12-31T23:59:00Z'));
+  env.setNow(at('2027-01-01T00:30:00Z'));
+  await env.service.syncApps();
+  assert.ok(!env.billing.ops.some((o) => o.op === 'createInvoice'), 'pas avant 02:00');
+  assert.deepEqual(P.periodOf(env.ConnectedApp.rows[0], '2026-12').minutes, 30, 'appel compté au mois de sa fin');
+  env.billing.failOn = 'addLine';
+  env.setNow(at('2027-01-01T02:01:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.ConnectedApp.rows[0].billing.invoices[0].lineAdded, false);
+  env.setNow(at('2027-01-01T02:02:00Z'));
+  const r = await env.service.syncApps();
+  await env.service.syncApps();
+  assert.equal(r.invoices, 1);
+  const ops = env.billing.ops.map((o) => o.op).filter((o) => o !== 'upsertCustomer' && o !== 'fetchInvoice');
+  assert.deepEqual(ops, ['createInvoice', 'addLine', 'addLine', 'finalizeAndSend']);
+  const line = env.billing.ops.find((o) => o.op === 'addLine');
+  assert.deepEqual([line.minutes, line.pricePer30Cents, line.month, line.currency], [30, 500, '2026-12', 'EUR']);
+  const inv = env.ConnectedApp.rows[0].billing.invoices[0];
+  assert.deepEqual([inv.month, inv.status, inv.totalCents, inv.number], ['2026-12', 'open', 500, 'F-in_1']);
+  const view = (await env.service.list(C1)).apps[0].billing.invoices[0];
+  assert.deepEqual([view.month, view.status, view.hostedUrl, view.minutes], ['2026-12', 'open', 'https://pay.example/in_1', 30]);
+  assert.ok(env.ConnectedApp.rows[0].events.some((e) => e.type === 'invoice_sent'));
+});
+
+test('postpayé : facture impayée 15 jours après l’échéance → pause (e-mail) ; payée → reprise', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  await env.service.setBilling(C1, out.app.id, postpaid());
+  env.twilio.subCalls.push(call('CA1', 60, '2026-12-10T10:00:00Z'));
+  env.setNow(at('2026-12-10T10:01:00Z'));
+  await env.service.syncApps();
+  env.setNow(at('2027-01-01T03:00:00Z'));
+  await env.service.syncApps(); // facture émise, échéance 31/01/2027
+  env.setNow(at('2027-02-14T23:59:00Z'));
+  await env.service.syncApps();
+  assert.equal(env.ConnectedApp.rows[0].status, 'active', 'pas avant échéance + 15 jours');
+  env.setNow(at('2027-02-15T00:01:00Z'));
+  await env.service.syncApps();
+  let row = env.ConnectedApp.rows[0];
+  assert.deepEqual([row.status, row.suspendedReason], ['suspended', 'unpaid']);
+  assert.match(env.mails.at(-1).subject, /facture impayée/);
+  await assert.rejects(env.service.resume(C1, out.app.id), (e) => e.code === 'APP_UNPAID');
+  env.billing.invoices.get('in_1').status = 'paid';
+  env.setNow(at('2027-02-15T01:10:00Z')); // relue au plus toutes les heures
+  await env.service.syncApps();
+  row = env.ConnectedApp.rows[0];
+  assert.deepEqual([row.status, row.suspendedReason], ['active', null]);
+});
+
+test('postpayé : route PUT /:id/billing réservée au titulaire', async () => {
+  const env = setup();
+  const out = await createDojoo(env);
+  const res = resMock();
+  const member = createConnectedAppsController({ guard: guardAs({ userId: 'u2', companyId: C1, role: 'member', isOwner: false }), service: env.service });
+  await member.setBilling({ params: { id: out.app.id }, body: { companyId: C1, billing: postpaid() }, query: {} }, res);
+  assert.equal(res.statusCode, 403);
+  const ok = resMock();
+  const owner = createConnectedAppsController({ guard: guardAs({ userId: 'u1', companyId: C1, role: 'owner', isOwner: true }), service: env.service });
+  await owner.setBilling({ params: { id: out.app.id }, body: { companyId: C1, billing: postpaid() }, query: {} }, ok);
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.body.app.billing.mode, 'postpaid');
+});
+
+test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, taxe Stripe Tax sinon sans, clés d’idempotence, prix décimal)', async () => {
+  const calls = [];
+  let taxFails = true;
+  const stripe = {
+    customers: {
+      create: async (f) => { calls.push(['customers.create', f]); return { id: 'cus_1' }; },
+      update: async (id, f) => { calls.push(['customers.update', id, f]); return { id }; },
+      listTaxIds: async () => ({ data: [] }),
+      createTaxId: async (id, f) => { calls.push(['createTaxId', id, f]); return {}; },
+    },
+    invoices: {
+      create: async (f, o) => { calls.push(['invoices.create', f, o]); if (f.automatic_tax && taxFails) throw new Error('customer_tax_location_invalid'); return { id: 'in_1', status: 'draft' }; },
+      retrieve: async (id) => ({ id, status: 'draft' }),
+      finalizeInvoice: async (id) => { calls.push(['finalize', id]); return { id, status: 'open' }; },
+      sendInvoice: async (id) => { calls.push(['send', id]); return { id, status: 'open', total: 500, currency: 'eur', number: 'F-1', due_date: 1801440000 }; },
+    },
+    invoiceItems: { create: async (f, o) => { calls.push(['invoiceItems.create', f, o]); return {}; } },
+  };
+  const ops = P.stripeBillingOps(() => stripe);
+  assert.equal(await ops.upsertCustomer({ customerId: null, customer: { name: 'DOJOO SAS', email: 'c@d.example', country: 'FR', vatNumber: 'FR12345678901' }, appId: 'a1', companyId: C1 }), 'cus_1');
+  assert.deepEqual(calls.find((c) => c[0] === 'createTaxId')[2], { type: 'eu_vat', value: 'FR12345678901' });
+  const inv = await ops.createInvoice({ customerId: 'cus_1', month: '2026-12', appId: 'a1', companyId: C1, appName: 'DOJOO', currency: 'EUR', daysUntilDue: 30 });
+  assert.equal(inv.id, 'in_1');
+  const [withTax, without] = calls.filter((c) => c[0] === 'invoices.create');
+  assert.deepEqual([withTax[1].collection_method, withTax[1].days_until_due, withTax[1].currency, withTax[1].automatic_tax.enabled], ['send_invoice', 30, 'eur', true]);
+  assert.equal(withTax[1].description, "Minutes d'appel DOJOO — décembre 2026");
+  assert.equal(without[1].automatic_tax, undefined, 'repli sans taxe automatique');
+  assert.notEqual(withTax[2].idempotencyKey, without[2].idempotencyKey);
+  await ops.addLine({ customerId: 'cus_1', invoiceId: 'in_1', month: '2026-12', appId: 'a1', appName: 'DOJOO', minutes: 30, pricePer30Cents: 500, currency: 'EUR' });
+  const item = calls.find((c) => c[0] === 'invoiceItems.create');
+  assert.deepEqual([item[1].quantity, item[1].unit_amount_decimal, item[1].invoice, item[2].idempotencyKey], [30, '16.6666666667', 'in_1', 'harx-app-invoice-line-a1-2026-12']);
+  const sent = await ops.finalizeAndSend('in_1');
+  assert.deepEqual(calls.slice(-2).map((c) => c[0]), ['finalize', 'send']);
+  assert.equal(P.invoiceFields(sent).totalCents, 500);
+  assert.equal(P.amountCents(147), 2450, '147 min = 24,50 €');
+});

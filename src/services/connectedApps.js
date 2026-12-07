@@ -2,6 +2,11 @@ import mongoose from 'mongoose';
 import twilio from 'twilio';
 import { config } from '../config/env.js';
 import { TWILIO_READ_CONCURRENCY, debitMinutesClamped } from './minutesGrace.js';
+import {
+  CAP_ALERT_RATIO, INVOICE_REFRESH_MS, MAX_SEEN_SIDS, addToPeriod, amountCents, billingOf, billingView, checkBillingInput, invoiceFields, isPostpaid,
+  monthLabel, monthsToInvoice, overdueInvoice, periodOf, stripeBillingOps, POSTPAID_DEFAULTS,
+} from './connectedAppsPostpaid.js';
+import { stripeClient } from './stripeService.js';
 
 /**
  * Applications connectées (décision du fondateur du 04/12/2026, revue le 05/12/2026 : maquette maquette-dojoo/solde.html).
@@ -66,7 +71,9 @@ export const billedMinutes = (seconds) => { const s = Number(seconds) || 0; retu
 /** Journal de l'application (maquette validée le 07/12/2026) : événements gardés (les plus récents). */
 export const MAX_EVENTS = 200;
 /** Types d'événements du journal. */
-export const EVENT_TYPES = ['created', 'number_added', 'token', 'paused_manual', 'paused_balance', 'resumed_manual', 'resumed_balance', 'low_balance', 'number_removed'];
+export const EVENT_TYPES = ['created', 'number_added', 'token', 'paused_manual', 'paused_balance', 'resumed_manual', 'resumed_balance', 'low_balance', 'number_removed',
+  // Facturation postpayée (07/12/2026)
+  'billing_postpaid', 'billing_prepaid', 'paused_cap', 'paused_unpaid', 'resumed_billing', 'cap_alert', 'invoice_sent'];
 /** Appels lus par page du journal ; export CSV : au plus JOURNAL_EXPORT_MAX appels. */
 export const JOURNAL_PAGE_SIZE = 50;
 export const JOURNAL_EXPORT_MAX = 10000;
@@ -204,6 +211,7 @@ export function appView(app, now = new Date()) {
     owedMinutes: Number(app.owedMinutes) || 0,
     usage: { month, minutes: Number(u?.minutes) || 0, calls: Number(u?.calls) || 0 },
     createdAt: app.createdAt || null,
+    billing: billingView(app, now),
   };
 }
 
@@ -213,6 +221,7 @@ export function appView(app, now = new Date()) {
  * Le texte brut (textContent) reste envoyé avec le HTML.
  */
 const plural = (n, one, many) => (n > 1 ? many : one);
+const euros = (cents) => `${(Number(cents) / 100).toFixed(2).replace('.', ',')} €`;
 export function appEmail(kind, v) {
   const sign = "L'équipe HARX";
   if (kind === 'low_balance') {
@@ -242,6 +251,36 @@ export function appEmail(kind, v) {
       subject: `HARX – numéro retiré de l'application ${v.name}`,
       text: `Bonjour,\n\n${p1.replace(/\*\*/g, '')}\n\n${p2}\n\n${sign}`,
       parts: { badge: 'Numéro retiré', tone: 'info', title: `Un numéro a été retiré de ${v.name}`, paras: [p1, p2], box: '', cta: 'Ouvrir mes applications', to: 'apps' },
+    };
+  }
+  // Facturation postpayée (07/12/2026). `client` : e-mail au contact de facturation du client (pas de bouton vers le portail HARX).
+  if (kind === 'cap_alert') {
+    const p1 = `La consommation de l'application « ${v.name} » atteint **${euros(v.amountCents)} HT** ce mois-ci, soit ${v.percent} % du plafond mensuel de ${euros(v.capCents)} HT.`;
+    const p2 = v.atCap === 'pause' ? "Au plafond, l'application sera mise en pause jusqu'au 1er du mois suivant." : "Au plafond, l'application continuera de fonctionner ; la consommation sera facturée en fin de mois.";
+    return {
+      subject: `HARX – ${v.percent} % du plafond mensuel de l'application ${v.name}`,
+      text: `Bonjour,\n\n${p1.replace(/\*\*/g, '')}\n\n${p2}\n\n${sign}`,
+      parts: { badge: 'Plafond bientôt atteint', tone: 'warn', title: `${v.percent} % du plafond pour ${v.name}`, paras: [p1, p2],
+        box: `Consommation du mois : **${euros(v.amountCents)} HT**\nPlafond mensuel : **${euros(v.capCents)} HT**`, cta: v.client ? '' : 'Ouvrir mes applications', to: 'apps',
+        footer: v.client ? `Vous recevez cet e-mail en tant que contact de facturation de **${v.customerName}**.` : '' },
+    };
+  }
+  if (kind === 'cap_paused') {
+    const p1 = `La consommation de l'application « ${v.name} » a atteint le plafond mensuel de **${euros(v.capCents)} HT** : l'application est en pause. Ses appels entrants et sortants sont refusés.`;
+    const p2 = "Elle reprendra d'elle-même le 1er du mois suivant, ou dès que le plafond sera relevé.";
+    return {
+      subject: `HARX – l'application ${v.name} a atteint son plafond mensuel`,
+      text: `Bonjour,\n\n${p1.replace(/\*\*/g, '')}\n\n${p2}\n\n${sign}`,
+      parts: { badge: 'Plafond atteint', tone: 'bad', title: `L'application ${v.name} est en pause`, paras: [p1, p2], box: '', cta: 'Ouvrir mes applications', to: 'apps' },
+    };
+  }
+  if (kind === 'unpaid_paused') {
+    const p1 = `La facture **${v.invoiceNumber || monthLabel(v.month)}** de l'application « ${v.name} » n'est pas payée ${v.graceDays} jours après son échéance : l'application est en pause. Ses appels entrants et sortants sont refusés.`;
+    const p2 = "Elle reprendra d'elle-même dès que la facture sera payée.";
+    return {
+      subject: `HARX – l'application ${v.name} est en pause : facture impayée`,
+      text: `Bonjour,\n\n${p1.replace(/\*\*/g, '')}\n\n${p2}\n\n${sign}`,
+      parts: { badge: 'Facture impayée', tone: 'bad', title: `L'application ${v.name} est en pause`, paras: [p1, p2], box: '', cta: 'Ouvrir mes applications', to: 'apps' },
     };
   }
   throw new Error(`e-mail inconnu : ${kind}`);
@@ -290,7 +329,7 @@ ${cta ? `<p style="margin:6px 0 22px;"><a href="${escapeHtml(cta)}" style="displ
 <p style="margin:0 0 22px;font-size:16px;color:#1e293b;">L'équipe HARX</p>
 </td></tr>
 <tr><td style="padding:16px 28px 20px;border-top:1px solid #f1e4ea;background:#fcf7f9;font-size:14px;line-height:1.5;color:#64748b;">
-Vous recevez cet e-mail en tant que titulaire du compte HARX de ${who}.<br>HARX · Paramétrage › Applications connectées
+${t.footer ? rich(t.footer) : `Vous recevez cet e-mail en tant que titulaire du compte HARX de ${who}.<br>HARX · Paramétrage › Applications connectées`}
 </td></tr></table></td></tr></table></body></html>`;
 }
 
@@ -384,6 +423,8 @@ export function defaultDeps() {
     return u?.email || null;
   };
   return {
+    // Factures postpayées (Stripe) : client Stripe chargé à la demande.
+    billing: stripeBillingOps(() => stripeClient()),
     twilio: async () => {
       const { phoneNumberService } = await import('./phoneNumberService.js');
       return twilioOpsFrom(phoneNumberService.twilioClient, config.twilioAccountSid);
@@ -467,9 +508,9 @@ export function createConnectedAppsService(overrides = {}) {
   }
 
   /** E-mail au titulaire : jamais bloquant. */
-  async function notify(app, kind, vars) {
+  async function notify(app, kind, vars, recipient = null) {
     try {
-      const to = await deps.ownerEmail(app);
+      const to = recipient || await deps.ownerEmail(app);
       if (!to) { log.warn?.(`[applications] e-mail « ${kind} » non envoyé (${app._id}) : adresse du titulaire introuvable`); return false; }
       const m = appEmail(kind, { name: app.name, ...vars });
       const company = await Promise.resolve(deps.companyName?.(app.companyId)).catch(() => null);
@@ -725,7 +766,9 @@ export function createConnectedAppsService(overrides = {}) {
   async function setStatus(app, status, reason) {
     const t = await tw();
     await t.setAccountStatus(app.subaccountSid, status);
-    event(app, status === 'suspended' ? (reason === 'manual' ? 'paused_manual' : 'paused_balance') : (app.suspendedReason === 'manual' ? 'resumed_manual' : 'resumed_balance'),
+    const paused = { manual: 'paused_manual', cap: 'paused_cap', unpaid: 'paused_unpaid' }[reason] || 'paused_balance';
+    const resumed = { manual: 'resumed_manual', balance: 'resumed_balance' }[app.suspendedReason] || 'resumed_billing';
+    event(app, status === 'suspended' ? paused : resumed,
       status === 'suspended' && reason !== 'manual' && Number(app.owedMinutes) > 0 ? { minutes: Number(app.owedMinutes) } : {});
     app.status = status;
     app.suspendedReason = status === 'suspended' ? reason : null;
@@ -744,6 +787,13 @@ export function createConnectedAppsService(overrides = {}) {
   async function resume(companyId, appId) {
     const app = await loadApp(companyId, appId);
     if (app.status === 'active') return { app: appView(app, deps.now()) };
+    if (isPostpaid(app)) {
+      const block = postpaidBlock(app, deps.now());
+      if (block === 'unpaid') fail(409, 'APP_UNPAID', "Une facture de l'application est impayée : elle reprendra dès son paiement.");
+      if (block === 'cap') fail(409, 'APP_CAP_REACHED', "Le plafond mensuel est atteint : relevez-le pour reprendre l'application.");
+      await setStatus(app, 'active', null);
+      return { app: appView(app, deps.now()) };
+    }
     const balance = await available(companyId);
     const owed = Number(app.owedMinutes) || 0;
     if (balance <= 0 || owed > 0) {
@@ -751,6 +801,167 @@ export function createConnectedAppsService(overrides = {}) {
     }
     await setStatus(app, 'active', null);
     return { app: appView(app, deps.now()) };
+  }
+
+  // -------------------------------------------------------------------------------------------------------------------------------
+  // Facturation postpayée (maquette maquette-postpaid validée le 07/12/2026)
+  // -------------------------------------------------------------------------------------------------------------------------------
+
+  /** Pause due à la facturation postpayée : 'unpaid' (facture en retard), 'cap' (plafond atteint, option « pause »), ou null. */
+  function postpaidBlock(app, now) {
+    const b = billingOf(app);
+    if (overdueInvoice(app, now, b.graceDays)) return 'unpaid';
+    const cur = periodOf(app, monthKey(now));
+    if (b.atCap === 'pause' && b.monthlyCapCents > 0 && amountCents(cur.minutes, b.pricePer30Cents) >= b.monthlyCapCents) return 'cap';
+    return null;
+  }
+
+  /**
+   * Réglages de facturation (titulaire) : prépayé, ou postpayé avec le client facturé, le plafond mensuel et le choix au plafond.
+   * Prix : tarif HARX (tranche de 30 minutes). Le client Stripe est créé (ou mis à jour) aussitôt.
+   */
+  async function setBilling(companyId, appId, input) {
+    const app = await loadApp(companyId, appId);
+    const checked = checkBillingInput(input);
+    if (checked.error) fail(400, 'APP_BILLING_INVALID', checked.error);
+    const v = checked.value;
+    const was = billingOf(app).mode;
+    const b = app.billing || {};
+    if (v.mode === 'postpaid') {
+      let stripeCustomerId = b.stripeCustomerId || null;
+      try {
+        stripeCustomerId = await deps.billing.upsertCustomer({ customerId: stripeCustomerId, customer: v.customer, appId: app._id, companyId });
+      } catch (e) {
+        log.error?.(`[applications] client Stripe non enregistré (${app._id}) : ${e?.message || e}`);
+        fail(502, 'APP_BILLING_STRIPE', "Le client n'a pas pu être enregistré chez Stripe. Vérifiez ses informations et réessayez.");
+      }
+      app.billing = {
+        ...(b.toObject ? b.toObject() : b),
+        mode: 'postpaid', customer: v.customer, stripeCustomerId, monthlyCapCents: v.monthlyCapCents, atCap: v.atCap,
+        pricePer30Cents: Number(b.pricePer30Cents) > 0 ? b.pricePer30Cents : POSTPAID_DEFAULTS.pricePer30Cents,
+        currency: b.currency || POSTPAID_DEFAULTS.currency, graceDays: Number(b.graceDays) > 0 ? b.graceDays : POSTPAID_DEFAULTS.graceDays,
+        since: was === 'postpaid' && b.since ? b.since : deps.now(),
+      };
+      if (was !== 'postpaid') event(app, 'billing_postpaid');
+    } else {
+      app.billing = { ...(b.toObject ? b.toObject() : b), mode: 'prepaid' };
+      if (was !== 'prepaid') event(app, 'billing_prepaid');
+    }
+    await app.save();
+    return { app: appView(app, deps.now()) };
+  }
+
+  /** Passage postpayé : appels comptés par mois de fin (sans toucher au solde), plafond, alerte 80 %, factures impayées. */
+  async function postpaidPass(app, t, out, now, month) {
+    const b = billingOf(app);
+    if (!app.usageCursor) {
+      app.usageCursor = now;
+    } else {
+      const since = new Date(app.usageCursor);
+      const from = new Date(since.getTime() - CALLS_OVERLAP_MS);
+      const calls = (await t.listCalls(app.subaccountSid, { endTimeAfter: from }))
+        .filter((c) => c.status === 'completed' && c.endTime && new Date(c.endTime) >= from)
+        .sort((x, y) => new Date(x.endTime) - new Date(y.endTime));
+      const seen = new Set(app.billing.seenSids || []);
+      let cursor = since;
+      for (const c of calls) {
+        const minutes = billedMinutes(c.duration);
+        if (minutes > 0 && !seen.has(c.sid)) {
+          const m = monthKey(new Date(c.endTime));
+          addToPeriod(app, m, minutes);
+          seen.add(c.sid);
+          if (m === month) app.usage = { month, minutes: (Number(app.usage.minutes) || 0) + minutes, calls: (Number(app.usage.calls) || 0) + 1 };
+          out.postpaidMinutes = (out.postpaidMinutes || 0) + minutes;
+        }
+        const end = new Date(c.endTime);
+        if (end > cursor) cursor = end;
+      }
+      app.usageCursor = cursor;
+      app.billing.seenSids = [...seen].slice(-MAX_SEEN_SIDS);
+    }
+    await refreshInvoices(app, now);
+    await app.save();
+
+    // Pause / reprise
+    const block = postpaidBlock(app, now);
+    const cur = periodOf(app, month);
+    const spent = amountCents(cur.minutes, b.pricePer30Cents);
+    if (app.status === 'active' && block) {
+      await setStatus(app, 'suspended', block);
+      out.suspended += 1;
+      log.warn?.(`[applications] postpayé : application en pause (${app._id}) : ${block}.`);
+      if (block === 'cap') await notify(app, 'cap_paused', { capCents: b.monthlyCapCents });
+      else {
+        const inv = overdueInvoice(app, now, b.graceDays);
+        await notify(app, 'unpaid_paused', { invoiceNumber: inv?.number, month: inv?.month, graceDays: b.graceDays });
+      }
+    } else if (app.status === 'suspended' && app.suspendedReason !== 'manual' && !block) {
+      await setStatus(app, 'active', null);
+      out.resumed += 1;
+      log.log?.(`[applications] postpayé : application reprise (${app._id}).`);
+    } else if (app.status === 'suspended' && app.suspendedReason !== 'manual' && block && app.suspendedReason !== block) {
+      app.suspendedReason = block;
+      await app.save();
+    }
+
+    // Alerte 80 % du plafond (une fois par mois), au titulaire et au client.
+    if (b.monthlyCapCents > 0 && spent >= CAP_ALERT_RATIO * b.monthlyCapCents && app.billing.capAlertMonth !== month) {
+      app.billing.capAlertMonth = month;
+      event(app, 'cap_alert', { minutes: cur.minutes });
+      await app.save();
+      const vars = { amountCents: spent, capCents: b.monthlyCapCents, percent: Math.min(100, Math.floor((spent / b.monthlyCapCents) * 100)), atCap: b.atCap };
+      await notify(app, 'cap_alert', vars);
+      if (b.customer.email) await notify(app, 'cap_alert', { ...vars, client: true, customerName: b.customer.name }, b.customer.email);
+      out.alerts += 1;
+    }
+  }
+
+  /** État des factures ouvertes relu chez Stripe (au plus toutes les heures). */
+  async function refreshInvoices(app, now) {
+    for (const inv of app.billing?.invoices || []) {
+      if (!inv.stripeInvoiceId || inv.status !== 'open') continue;
+      if (inv.checkedAt && now.getTime() - new Date(inv.checkedAt).getTime() < INVOICE_REFRESH_MS) continue;
+      try {
+        Object.assign(inv, invoiceFields(await deps.billing.fetchInvoice(inv.stripeInvoiceId)), { checkedAt: now });
+      } catch (e) {
+        log.error?.(`[applications] facture illisible chez Stripe (${app._id}, ${inv.month}) : ${e?.message || e}`);
+      }
+    }
+  }
+
+  /** Factures des mois terminés : brouillon → ligne → finalisée et envoyée ; chaque étape enregistrée, reprise au passage suivant. */
+  async function invoicing(app, now, out) {
+    const months = monthsToInvoice(app, now);
+    if (!months.length) return;
+    const b = billingOf(app);
+    const customerId = app.billing?.stripeCustomerId;
+    if (!customerId) { log.error?.(`[applications] facture non émise (${app._id}) : pas de client Stripe.`); return; }
+    for (const month of months) {
+      try {
+        app.billing.invoices = app.billing.invoices || [];
+        let inv = app.billing.invoices.find((i) => i.month === month);
+        const minutes = periodOf(app, month).minutes;
+        if (!inv) {
+          const created = await deps.billing.createInvoice({ customerId, month, appId: app._id, companyId: app.companyId, appName: app.name, currency: b.currency, daysUntilDue: POSTPAID_DEFAULTS.daysUntilDue });
+          app.billing.invoices.push({ month, minutes, ...invoiceFields(created), lineAdded: false });
+          await app.save();
+          inv = app.billing.invoices.find((i) => i.month === month);
+        }
+        if (!inv.lineAdded) {
+          await deps.billing.addLine({ customerId, invoiceId: inv.stripeInvoiceId, month, appId: app._id, appName: app.name, minutes, pricePer30Cents: b.pricePer30Cents, currency: b.currency });
+          inv.lineAdded = true;
+          await app.save();
+        }
+        const sent = await deps.billing.finalizeAndSend(inv.stripeInvoiceId);
+        Object.assign(inv, invoiceFields(sent), { checkedAt: now });
+        event(app, 'invoice_sent', { minutes });
+        await app.save();
+        out.invoices = (out.invoices || 0) + 1;
+        log.log?.(`[applications] facture postpayée envoyée (${app._id}, ${month}) : ${minutes} min, ${inv.totalCents} ${inv.currency}.`);
+      } catch (e) {
+        log.error?.(`[applications] facture postpayée non émise (${app._id}, ${month}) : ${e?.message || e}`);
+      }
+    }
   }
 
   /** Suppression : TOUS les numéros rendus au compte principal (et à HARX), anciennes clés supprimées, sous-compte fermé. */
@@ -883,70 +1094,76 @@ export function createConnectedAppsService(overrides = {}) {
     const month = monthKey(now);
     if (!app.usage || app.usage.month !== month) app.usage = { month, minutes: 0, calls: 0 };
 
-    // a. Appels
-    if (!app.usageCursor) {
-      app.usageCursor = now; // premier passage (application d'avant le 05/12/2026) : point de départ, rien de rétroactif
+    if (isPostpaid(app)) {
+      await postpaidPass(app, t, out, now, month);
     } else {
-      const since = new Date(app.usageCursor);
-      const from = new Date(since.getTime() - CALLS_OVERLAP_MS);
-      const calls = (await t.listCalls(app.subaccountSid, { endTimeAfter: from }))
-        .filter((c) => c.status === 'completed' && c.endTime && new Date(c.endTime) >= from)
-        .sort((x, y) => new Date(x.endTime) - new Date(y.endTime));
-      let cursor = since;
-      for (const c of calls) {
-        const minutes = billedMinutes(c.duration);
-        if (minutes > 0) {
-          const r = await deps.wallet.debit({ companyId, keys: [`app-call:${c.sid}`], cost: minutes, seconds: Number(c.duration) || 0 });
-          if (r?.retryLater) break; // solde modifié par un autre débit : repris au passage suivant (curseur non avancé)
-          if (r) {
-            const waived = Number(r.waived) || 0;
-            app.owedMinutes = (Number(app.owedMinutes) || 0) + waived;
-            app.usage = { month, minutes: (Number(app.usage.minutes) || 0) + minutes, calls: (Number(app.usage.calls) || 0) + 1 };
-            out.debitedMinutes += Number(r.debit) || 0;
-            out.owedMinutes += waived;
+      // a. Appels
+      if (!app.usageCursor) {
+        app.usageCursor = now; // premier passage (application d'avant le 05/12/2026) : point de départ, rien de rétroactif
+      } else {
+        const since = new Date(app.usageCursor);
+        const from = new Date(since.getTime() - CALLS_OVERLAP_MS);
+        const calls = (await t.listCalls(app.subaccountSid, { endTimeAfter: from }))
+          .filter((c) => c.status === 'completed' && c.endTime && new Date(c.endTime) >= from)
+          .sort((x, y) => new Date(x.endTime) - new Date(y.endTime));
+        let cursor = since;
+        for (const c of calls) {
+          const minutes = billedMinutes(c.duration);
+          if (minutes > 0) {
+            const r = await deps.wallet.debit({ companyId, keys: [`app-call:${c.sid}`], cost: minutes, seconds: Number(c.duration) || 0 });
+            if (r?.retryLater) break; // solde modifié par un autre débit : repris au passage suivant (curseur non avancé)
+            if (r) {
+              const waived = Number(r.waived) || 0;
+              app.owedMinutes = (Number(app.owedMinutes) || 0) + waived;
+              app.usage = { month, minutes: (Number(app.usage.minutes) || 0) + minutes, calls: (Number(app.usage.calls) || 0) + 1 };
+              out.debitedMinutes += Number(r.debit) || 0;
+              out.owedMinutes += waived;
+            }
           }
+          const end = new Date(c.endTime);
+          if (end > cursor) cursor = end;
         }
-        const end = new Date(c.endTime);
-        if (end > cursor) cursor = end;
+        app.usageCursor = cursor;
       }
-      app.usageCursor = cursor;
-    }
 
-    // b. Dette
-    let balance = await available(companyId);
-    if (app.owedMinutes > 0 && balance > 0) {
-      const pay = Math.min(app.owedMinutes, balance);
-      const r = await deps.wallet.debit({ companyId, keys: [`app-owed:${app._id}:${Date.now()}-${(owedSeq += 1)}`], cost: pay, seconds: 0 });
-      if (r && !r.retryLater) {
-        app.owedMinutes = Math.max(0, app.owedMinutes - (Number(r.debit) || 0));
-        balance = await available(companyId);
+      // b. Dette
+      let balance = await available(companyId);
+      if (app.owedMinutes > 0 && balance > 0) {
+        const pay = Math.min(app.owedMinutes, balance);
+        const r = await deps.wallet.debit({ companyId, keys: [`app-owed:${app._id}:${Date.now()}-${(owedSeq += 1)}`], cost: pay, seconds: 0 });
+        if (r && !r.retryLater) {
+          app.owedMinutes = Math.max(0, app.owedMinutes - (Number(r.debit) || 0));
+          balance = await available(companyId);
+        }
       }
-    }
-    await app.save();
-
-    // c. Pause / reprise
-    const blocked = balance <= 0 || app.owedMinutes > 0;
-    if (app.status === 'active' && blocked) {
-      await setStatus(app, 'suspended', 'balance');
-      out.suspended += 1;
-      log.warn?.(`[applications] solde épuisé, application en pause (${app._id}) ; dette : ${app.owedMinutes} min.`);
-      await notify(app, 'paused', { owed: app.owedMinutes });
-    } else if (app.status === 'suspended' && app.suspendedReason !== 'manual' && !blocked) {
-      await setStatus(app, 'active', null);
-      out.resumed += 1;
-      log.log?.(`[applications] solde rechargé, application reprise (${app._id}).`);
-    }
-
-    // d. Alerte « 30 minutes »
-    if (balance > LOW_BALANCE_MINUTES) {
-      if (app.lowBalanceAlertAt) { app.lowBalanceAlertAt = null; await app.save(); }
-    } else if (balance > 0 && app.status === 'active' && !app.lowBalanceAlertAt) {
-      app.lowBalanceAlertAt = deps.now();
-      event(app, 'low_balance', { minutes: balance });
       await app.save();
-      await notify(app, 'low_balance', { available: balance });
-      out.alerts += 1;
+
+      // c. Pause / reprise
+      const blocked = balance <= 0 || app.owedMinutes > 0;
+      if (app.status === 'active' && blocked) {
+        await setStatus(app, 'suspended', 'balance');
+        out.suspended += 1;
+        log.warn?.(`[applications] solde épuisé, application en pause (${app._id}) ; dette : ${app.owedMinutes} min.`);
+        await notify(app, 'paused', { owed: app.owedMinutes });
+      } else if (app.status === 'suspended' && app.suspendedReason !== 'manual' && !blocked) {
+        await setStatus(app, 'active', null);
+        out.resumed += 1;
+        log.log?.(`[applications] solde rechargé, application reprise (${app._id}).`);
+      }
+
+      // d. Alerte « 30 minutes »
+      if (balance > LOW_BALANCE_MINUTES) {
+        if (app.lowBalanceAlertAt) { app.lowBalanceAlertAt = null; await app.save(); }
+      } else if (balance > 0 && app.status === 'active' && !app.lowBalanceAlertAt) {
+        app.lowBalanceAlertAt = deps.now();
+        event(app, 'low_balance', { minutes: balance });
+        await app.save();
+        await notify(app, 'low_balance', { available: balance });
+        out.alerts += 1;
+      }
+
     }
+    await invoicing(app, now, out);
 
     // e. Garde des numéros
     // Numéros relus en base : un ajout en cours (enregistré avant le déplacement) depuis le début du passage n'est jamais retiré.
@@ -976,7 +1193,7 @@ export function createConnectedAppsService(overrides = {}) {
     running = true;
     try {
       const { ConnectedApp } = await models();
-      const apps = await ConnectedApp.find({ subaccountSid: { $nin: [null, ''] }, $or: [{ status: 'active' }, { status: 'suspended', suspendedReason: { $in: ['balance', 'cap'] } }] });
+      const apps = await ConnectedApp.find({ subaccountSid: { $nin: [null, ''] }, $or: [{ status: 'active' }, { status: 'suspended', suspendedReason: { $in: ['balance', 'cap', 'unpaid'] } }] });
       if (!apps.length) return out;
       const t = await tw();
       // Une entreprise à la fois par file (même solde) ; plusieurs entreprises en parallèle, au plus `concurrency`.
@@ -996,7 +1213,7 @@ export function createConnectedAppsService(overrides = {}) {
     }
   }
 
-  return { list, create, addNumber, rotateSecret, suspend, resume, remove, syncApps, journal, journalExport };
+  return { list, create, addNumber, rotateSecret, suspend, resume, remove, syncApps, journal, journalExport, setBilling };
 }
 
 let shared = null;

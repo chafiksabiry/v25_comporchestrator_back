@@ -75,6 +75,8 @@ export function createConnectedAppsController(deps = {}) {
       res.set('X-Journal-Truncated', out.truncated ? '1' : '0');
       return res.status(200).send(out.csv);
     }),
+    // Facturation (07/12/2026) : prépayé, ou postpayé (client facturé, plafond mensuel, choix au plafond).
+    setBilling: run(async (req, res, { companyId }) => send(res, { app: (await svc().setBilling(companyId, req.params.id, req.body?.billing || {})).app })),
     remove: run(async (req, res, { companyId }) => send(res, { app: (await svc().remove(companyId, req.params.id)).app })),
   };
 }
