@@ -255,18 +255,18 @@ export function appEmail(kind, v) {
   }
   // Facturation postpayée (07/12/2026). `client` : e-mail au contact de facturation du client (pas de bouton vers le portail HARX).
   if (kind === 'cap_alert') {
-    const p1 = `La consommation de l'application « ${v.name} » atteint **${euros(v.amountCents)} HT** ce mois-ci, soit ${v.percent} % du plafond mensuel de ${euros(v.capCents)} HT.`;
+    const p1 = `La consommation de l'application « ${v.name} » atteint **${euros(v.amountCents)}** ce mois-ci, soit ${v.percent} % du plafond mensuel de ${euros(v.capCents)}.`;
     const p2 = v.atCap === 'pause' ? "Au plafond, l'application sera mise en pause jusqu'au 1er du mois suivant." : "Au plafond, l'application continuera de fonctionner ; la consommation sera facturée en fin de mois.";
     return {
       subject: `HARX – ${v.percent} % du plafond mensuel de l'application ${v.name}`,
       text: `Bonjour,\n\n${p1.replace(/\*\*/g, '')}\n\n${p2}\n\n${sign}`,
       parts: { badge: 'Plafond bientôt atteint', tone: 'warn', title: `${v.percent} % du plafond pour ${v.name}`, paras: [p1, p2],
-        box: `Consommation du mois : **${euros(v.amountCents)} HT**\nPlafond mensuel : **${euros(v.capCents)} HT**`, cta: v.client ? '' : 'Ouvrir mes applications', to: 'apps',
+        box: `Consommation du mois : **${euros(v.amountCents)}**\nPlafond mensuel : **${euros(v.capCents)}**`, cta: v.client ? '' : 'Ouvrir mes applications', to: 'apps',
         footer: v.client ? `Vous recevez cet e-mail en tant que contact de facturation de **${v.customerName}**.` : '' },
     };
   }
   if (kind === 'cap_paused') {
-    const p1 = `La consommation de l'application « ${v.name} » a atteint le plafond mensuel de **${euros(v.capCents)} HT** : l'application est en pause. Ses appels entrants et sortants sont refusés.`;
+    const p1 = `La consommation de l'application « ${v.name} » a atteint le plafond mensuel de **${euros(v.capCents)}** : l'application est en pause. Ses appels entrants et sortants sont refusés.`;
     const p2 = "Elle reprendra d'elle-même le 1er du mois suivant, ou dès que le plafond sera relevé.";
     return {
       subject: `HARX – l'application ${v.name} a atteint son plafond mensuel`,

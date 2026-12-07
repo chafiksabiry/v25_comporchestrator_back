@@ -953,9 +953,8 @@ test('postpayé : route PUT /:id/billing réservée au titulaire', async () => {
   assert.equal(ok.body.app.billing.mode, 'postpaid');
 });
 
-test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, taxe Stripe Tax sinon sans, clés d’idempotence, prix décimal)', async () => {
+test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, prix TTC sans taxe ajoutée, clés d’idempotence, prix décimal)', async () => {
   const calls = [];
-  let taxFails = true;
   const stripe = {
     customers: {
       create: async (f) => { calls.push(['customers.create', f]); return { id: 'cus_1' }; },
@@ -964,7 +963,7 @@ test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, taxe St
       createTaxId: async (id, f) => { calls.push(['createTaxId', id, f]); return {}; },
     },
     invoices: {
-      create: async (f, o) => { calls.push(['invoices.create', f, o]); if (f.automatic_tax && taxFails) throw new Error('customer_tax_location_invalid'); return { id: 'in_1', status: 'draft' }; },
+      create: async (f, o) => { calls.push(['invoices.create', f, o]); return { id: 'in_1', status: 'draft' }; },
       retrieve: async (id) => ({ id, status: 'draft' }),
       finalizeInvoice: async (id) => { calls.push(['finalize', id]); return { id, status: 'open' }; },
       sendInvoice: async (id) => { calls.push(['send', id]); return { id, status: 'open', total: 500, currency: 'eur', number: 'F-1', due_date: 1801440000 }; },
@@ -976,11 +975,12 @@ test('postpayé : appels Stripe (facture « send_invoice » à 30 jours, taxe St
   assert.deepEqual(calls.find((c) => c[0] === 'createTaxId')[2], { type: 'eu_vat', value: 'FR12345678901' });
   const inv = await ops.createInvoice({ customerId: 'cus_1', month: '2026-12', appId: 'a1', companyId: C1, appName: 'DOJOO', currency: 'EUR', daysUntilDue: 30 });
   assert.equal(inv.id, 'in_1');
-  const [withTax, without] = calls.filter((c) => c[0] === 'invoices.create');
-  assert.deepEqual([withTax[1].collection_method, withTax[1].days_until_due, withTax[1].currency, withTax[1].automatic_tax.enabled], ['send_invoice', 30, 'eur', true]);
-  assert.equal(withTax[1].description, "Minutes d'appel DOJOO — décembre 2026");
-  assert.equal(without[1].automatic_tax, undefined, 'repli sans taxe automatique');
-  assert.notEqual(withTax[2].idempotencyKey, without[2].idempotencyKey);
+  const creates = calls.filter((c) => c[0] === 'invoices.create');
+  assert.equal(creates.length, 1, 'une seule création de facture');
+  const [, f, o] = creates[0];
+  assert.deepEqual([f.collection_method, f.days_until_due, f.currency, f.automatic_tax.enabled], ['send_invoice', 30, 'eur', false], 'prix TTC : aucune taxe ajoutée');
+  assert.equal(f.description, "Minutes d'appel DOJOO — décembre 2026");
+  assert.equal(o.idempotencyKey, 'harx-app-invoice-a1-2026-12');
   await ops.addLine({ customerId: 'cus_1', invoiceId: 'in_1', month: '2026-12', appId: 'a1', appName: 'DOJOO', minutes: 30, pricePer30Cents: 500, currency: 'EUR' });
   const item = calls.find((c) => c[0] === 'invoiceItems.create');
   assert.deepEqual([item[1].quantity, item[1].unit_amount_decimal, item[1].invoice, item[2].idempotencyKey], [30, '16.6666666667', 'in_1', 'harx-app-invoice-line-a1-2026-12']);
