@@ -63,6 +63,97 @@ export const monthKey = (date) => `${date.getUTCFullYear()}-${String(date.getUTC
 /** Minutes décomptées d'un appel : 1 minute entamée = 1 minute ; 0 seconde = rien. */
 export const billedMinutes = (seconds) => { const s = Number(seconds) || 0; return s > 0 ? Math.ceil(s / 60) : 0; };
 
+/** Journal de l'application (maquette validée le 07/12/2026) : événements gardés (les plus récents). */
+export const MAX_EVENTS = 200;
+/** Types d'événements du journal. */
+export const EVENT_TYPES = ['created', 'number_added', 'token', 'paused_manual', 'paused_balance', 'resumed_manual', 'resumed_balance', 'low_balance', 'number_removed'];
+/** Appels lus par page du journal ; export CSV : au plus JOURNAL_EXPORT_MAX appels. */
+export const JOURNAL_PAGE_SIZE = 50;
+export const JOURNAL_EXPORT_MAX = 10000;
+/** Filtres du journal : tous, aboutis, sans réponse et échecs, sortants, entrants. */
+export const JOURNAL_FILTERS = ['all', 'completed', 'missed', 'outbound', 'inbound'];
+const MISSED = new Set(['no-answer', 'busy', 'failed', 'canceled']);
+
+/** Sens lisible d'un appel Twilio : 'inbound' (entrant) ou 'outbound' (sortant : outbound-api, outbound-dial). */
+export const callDirection = (d) => (String(d || '').startsWith('outbound') ? 'outbound' : 'inbound');
+
+/** Numéro d'un correspondant masqué en partie dans la liste : +33763123412 → +33763••••12. Rien à masquer sous 8 caractères. */
+export function maskNumber(value) {
+  const v = String(value || '');
+  if (v.length < 8) return v;
+  return `${v.slice(0, v.length - 6)}••••${v.slice(-2)}`;
+}
+
+/** L'appel correspond-il au filtre du journal ? */
+export function journalKeeps(call, filter) {
+  if (filter === 'completed') return call.status === 'completed';
+  if (filter === 'missed') return MISSED.has(call.status);
+  if (filter === 'outbound' || filter === 'inbound') return callDirection(call.direction) === filter;
+  return true;
+}
+
+/**
+ * Décompte d'un appel pour le journal : 'debited' (minutes prises sur le solde), 'pending' (terminé après le dernier passage :
+ * décompté au passage suivant, ≈ 1 minute), 'not_billed' (antérieur à la mise en service du décompte), 'none' (pas abouti, 0 s).
+ */
+export function callBilling(call, { charged, usageCursor }) {
+  const minutes = call.status === 'completed' ? billedMinutes(call.duration) : 0;
+  if (minutes <= 0) return { billing: 'none', minutes: 0 };
+  if (charged) return { billing: 'debited', minutes };
+  const end = call.endTime ? new Date(call.endTime) : null;
+  if (!usageCursor || !end || end > new Date(usageCursor)) return { billing: 'pending', minutes };
+  return { billing: 'not_billed', minutes: 0 };
+}
+
+/** Ligne du journal renvoyée au portail. `own` : numéros de l'application (jamais masqués) ; `mask` : masque le correspondant. */
+export function journalRow(call, { own, charged, usageCursor, mask = true }) {
+  const direction = callDirection(call.direction);
+  const hide = (n) => (mask && !own.has(String(n || '')) ? maskNumber(n) : String(n || ''));
+  return {
+    sid: call.sid,
+    startTime: call.startTime || null,
+    endTime: call.endTime || null,
+    direction,
+    from: hide(call.from),
+    to: hide(call.to),
+    status: call.status,
+    duration: Number(call.duration) || 0,
+    ...callBilling(call, { charged, usageCursor }),
+  };
+}
+
+/** Événements du journal, du plus récent au plus ancien ; création reconstituée pour une application d'avant le journal. */
+export function journalEvents(app, limit = 50) {
+  const list = (app.events || []).map((e) => ({ at: e.at, type: e.type, phoneNumber: e.phoneNumber || null, minutes: e.minutes ?? null }));
+  if (!list.some((e) => e.type === 'created') && app.createdAt) {
+    list.push({ at: app.createdAt, type: 'created', phoneNumber: numbersOf(app)[0]?.phoneNumber || null, minutes: null });
+  }
+  // Du plus récent au plus ancien ; à la même seconde, l'ordre d'enregistrement (le dernier d'abord).
+  return list.map((e, i) => ({ e, i })).sort((a, b) => (new Date(b.e.at) - new Date(a.e.at)) || (b.i - a.i)).map((x) => x.e).slice(0, limit);
+}
+
+const CSV_HEAD = ['Date et heure', 'Sens', 'De', 'Vers', 'État', 'Durée (s)', 'Minutes décomptées', 'Décompte'];
+const CSV_STATUS = { completed: 'Abouti', 'no-answer': 'Sans réponse', busy: 'Occupé', failed: 'Échec', canceled: 'Annulé', 'in-progress': 'En cours', ringing: 'Sonne', queued: 'En attente' };
+const CSV_BILLING = { debited: 'Décompté', pending: 'En cours de décompte', not_billed: 'Non décompté', none: '' };
+const FORMULA = /^[=+\-@\t\r]/;
+/** Cellule CSV : guillemets si besoin ; une formule (=, -, @…) neutralisée par une apostrophe, sauf un numéro « +33… ». */
+const csvCell = (v) => {
+  let t = String(v ?? '');
+  if (FORMULA.test(t) && !/^\+\d+$/.test(t)) t = `'${t}`;
+  return /[";\n\r]/.test(t) || t.startsWith('+') ? `"${t.replace(/"/g, '""')}"` : t;
+};
+/** Date et heure locales (fuseau du titulaire, Europe/Paris par défaut) : « 07/12/2026 14:13:05 ». */
+export function localTime(date, timeZone = 'Europe/Paris') {
+  if (!date) return '';
+  try { return new Intl.DateTimeFormat('fr-FR', { timeZone, dateStyle: 'short', timeStyle: 'medium' }).format(new Date(date)).replace(',', ''); } catch { return new Date(date).toISOString(); }
+}
+/** Export CSV du journal (séparateur « ; », numéros complets, BOM pour Excel). */
+export function journalCsv(rows, timeZone) {
+  const lines = [CSV_HEAD, ...rows.map((r) => [localTime(r.startTime, timeZone), r.direction === 'outbound' ? 'Sortant' : 'Entrant', r.from, r.to,
+    CSV_STATUS[r.status] || r.status, r.duration, r.minutes, CSV_BILLING[r.billing] ?? ''])];
+  return `\uFEFF${lines.map((l) => l.map(csvCell).join(';')).join('\r\n')}\r\n`;
+}
+
 /** Nom saisi : 1 à 60 caractères visibles. */
 export function validateName(value) {
   const name = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -205,6 +296,16 @@ export function twilioOpsFrom(client, mainAccountSid, { clientFor = (sid, token)
     // Appels terminés du sous-compte depuis `endTimeAfter` (GET /2010-04-01/Accounts/{sub}/Calls?Status=completed&EndTime>=…).
     listCalls: async (accountSid, { endTimeAfter }) => (await acct(accountSid).calls.list({ status: 'completed', endTimeAfter, limit: 1000 }))
       .map((c) => ({ sid: c.sid, status: c.status, duration: c.duration, endTime: c.endTime, direction: c.direction })),
+    // Journal (07/12/2026) : une page d'appels du sous-compte, tous états, du plus récent au plus ancien
+    // (GET /2010-04-01/Accounts/{sub}/Calls?StartTime>=…&StartTime<=…). `nextUrl` : page suivante rendue par Twilio, vérifiée par l'appelant.
+    pageCalls: async (accountSid, { startTimeAfter, startTimeBefore, status, pageSize }, nextUrl) => {
+      const calls = acct(accountSid).calls;
+      const page = nextUrl ? await calls.getPage(nextUrl) : await calls.page({ startTimeAfter, startTimeBefore, ...(status ? { status } : {}), pageSize });
+      return {
+        calls: (page.instances || []).map((c) => ({ sid: c.sid, status: c.status, duration: c.duration, startTime: c.startTime, endTime: c.endTime, direction: c.direction, from: c.from, to: c.to })),
+        nextUrl: page.nextPageUrl || null,
+      };
+    },
     // Anciennes clés restreintes (applications créées avant le 05/12/2026) : supprimées au « Nouveau token » et à la suppression.
     deleteKey: async (accountSid, keySid) => {
       try { await client.iam.v1.apiKey(keySid).remove(); } catch (e) {
@@ -248,6 +349,16 @@ export function defaultDeps() {
         return Math.max(0, (Number(w?.minutes) || 0) - (Number(w?.reservedCredits) || 0));
       },
       debit: (args) => debitMinutesClamped({ ...args, companyId: new mongoose.Types.ObjectId(String(args.companyId)) }),
+      // Journal : parmi `keys`, celles déjà débitées (chargedCallSids du solde).
+      charged: async (companyId, keys) => {
+        if (!keys.length) return new Set();
+        const { default: MinutesCompany } = await import('../models/MinutesCompany.js');
+        const [r] = await MinutesCompany.aggregate([
+          { $match: { companyId: new mongoose.Types.ObjectId(String(companyId)) } },
+          { $project: { hit: { $setIntersection: [{ $ifNull: ['$chargedCallSids', []] }, keys] } } },
+        ]);
+        return new Set((r?.hit || []).map(String));
+      },
     },
     // Titulaire prévenu : celui qui a créé l'application, sinon le titulaire de l'entreprise.
     ownerEmail: async (app) => {
@@ -309,6 +420,12 @@ export function createConnectedAppsService(overrides = {}) {
       log.warn?.(`[applications] e-mail « ${kind} » non envoyé (${app._id}) : ${e?.message || e}`);
       return false;
     }
+  }
+
+  /** Événement du journal : ajouté au document (enregistré par le prochain save), les MAX_EVENTS plus récents gardés. */
+  function event(app, type, extra = {}) {
+    const e = { at: deps.now(), type, ...(extra.phoneNumber ? { phoneNumber: extra.phoneNumber } : {}), ...(Number.isFinite(extra.minutes) ? { minutes: extra.minutes } : {}) };
+    app.events = [...(app.events || []), e].slice(-MAX_EVENTS);
   }
 
   /** Liste des applications de l'entreprise et solde de minutes disponible. */
@@ -452,6 +569,7 @@ export function createConnectedAppsService(overrides = {}) {
       setNumbers(app, [{ ...entry, pending: false }]);
       app.status = 'active';
       app.usageCursor = deps.now();
+      event(app, 'created', { phoneNumber: entry.phoneNumber });
       await app.save();
       log.log?.(`[applications] application créée (${app._id}) pour l'entreprise ${companyId}.`);
       return { app: appView(app, deps.now()), authToken };
@@ -494,6 +612,7 @@ export function createConnectedAppsService(overrides = {}) {
       await moveIn(t, sub, entry, app._id);
       moved = true;
       setNumbers(app, [...existing, { ...entry, pending: false }]);
+      event(app, 'number_added', { phoneNumber: entry.phoneNumber });
       await app.save();
       log.log?.(`[applications] numéro ${line.phoneNumber} ajouté à l'application ${app._id}.`);
       return { app: appView(app, deps.now()) };
@@ -539,6 +658,7 @@ export function createConnectedAppsService(overrides = {}) {
     }
     app.apiKeySid = null;
     app.staleKeySids = stale;
+    event(app, 'token');
     await app.save();
     return { app: appView(app, deps.now()), authToken };
   }
@@ -546,6 +666,8 @@ export function createConnectedAppsService(overrides = {}) {
   async function setStatus(app, status, reason) {
     const t = await tw();
     await t.setAccountStatus(app.subaccountSid, status);
+    event(app, status === 'suspended' ? (reason === 'manual' ? 'paused_manual' : 'paused_balance') : (app.suspendedReason === 'manual' ? 'resumed_manual' : 'resumed_balance'),
+      status === 'suspended' && reason !== 'manual' && Number(app.owedMinutes) > 0 ? { minutes: Number(app.owedMinutes) } : {});
     app.status = status;
     app.suspendedReason = status === 'suspended' ? reason : null;
     app.suspendedAt = status === 'suspended' ? deps.now() : null;
@@ -555,7 +677,7 @@ export function createConnectedAppsService(overrides = {}) {
   async function suspend(companyId, appId) {
     const app = await loadApp(companyId, appId);
     if (app.status !== 'suspended') await setStatus(app, 'suspended', 'manual');
-    else if (app.suspendedReason !== 'manual') { app.suspendedReason = 'manual'; await app.save(); }
+    else if (app.suspendedReason !== 'manual') { app.suspendedReason = 'manual'; event(app, 'paused_manual'); await app.save(); }
     return { app: appView(app, deps.now()) };
   }
 
@@ -603,6 +725,89 @@ export function createConnectedAppsService(overrides = {}) {
     app.closedAt = deps.now();
     await app.save();
     return { app: appView(app, deps.now()) };
+  }
+
+  /** Bornes du journal : dates valides, `from` ≤ `to`, 93 jours au plus ; par défaut les dernières 24 h. */
+  function journalRange(q) {
+    const now = deps.now();
+    const to = q.to ? new Date(q.to) : now;
+    const from = q.from ? new Date(q.from) : new Date(to.getTime() - 24 * 3600 * 1000);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from > to) fail(400, 'APP_JOURNAL_RANGE', 'Période invalide.');
+    if (to - from > 93 * 24 * 3600 * 1000) fail(400, 'APP_JOURNAL_RANGE', 'Choisissez une période de 93 jours au plus.');
+    const filter = JOURNAL_FILTERS.includes(q.filter) ? q.filter : 'all';
+    return { from, to, filter };
+  }
+
+  /** Page suivante : seulement une adresse Twilio des appels de CE sous-compte (jamais une autre adresse fournie par le portail). */
+  function checkedCursor(app, cursor) {
+    if (!cursor) return null;
+    const prefix = `https://api.twilio.com/2010-04-01/Accounts/${app.subaccountSid}/Calls.json?`;
+    if (typeof cursor !== 'string' || !cursor.startsWith(prefix) || cursor.length > 2000) fail(400, 'APP_JOURNAL_CURSOR', 'Page invalide : rechargez le journal.');
+    return cursor;
+  }
+
+  /** Une page d'appels (filtrés, bornés) et leur décompte. */
+  async function journalPage(app, companyId, t, { from, to, filter }, cursor, pageSize, mask) {
+    const status = filter === 'completed' ? 'completed' : undefined;
+    const page = await t.pageCalls(app.subaccountSid, { startTimeAfter: from, startTimeBefore: to, status, pageSize }, cursor);
+    const calls = page.calls.filter((c) => {
+      const st = c.startTime ? new Date(c.startTime) : null;
+      return (!st || (st >= from && st <= to)) && journalKeeps(c, filter);
+    });
+    const charged = await deps.wallet.charged(companyId, calls.map((c) => `app-call:${c.sid}`));
+    const own = new Set(numbersOf(app).map((n) => String(n.phoneNumber)));
+    const rows = calls.map((c) => journalRow(c, { own, charged: charged.has(`app-call:${c.sid}`), usageCursor: app.usageCursor, mask }));
+    return { rows, nextUrl: page.nextUrl };
+  }
+
+  /**
+   * Journal de l'application (maquette validée le 07/12/2026) : appels du sous-compte sur la période (une page, « Voir plus » avec
+   * `cursor`), décompte de chacun, résumé du mois, solde disponible et événements. Numéros des correspondants masqués en partie.
+   */
+  async function journal(companyId, appId, q = {}) {
+    const app = await loadApp(companyId, appId);
+    const range = journalRange(q);
+    const t = await tw();
+    let page;
+    try {
+      page = await journalPage(app, companyId, t, range, checkedCursor(app, q.cursor), JOURNAL_PAGE_SIZE, true);
+    } catch (e) {
+      if (e instanceof ConnectedAppError) throw e;
+      log.error?.(`[applications] journal illisible (${app._id}) : ${e?.message || e}`);
+      fail(502, 'APP_JOURNAL_FAILED', 'Le journal est momentanément illisible. Réessayez dans quelques minutes.');
+    }
+    const view = appView(app, deps.now());
+    return {
+      calls: page.rows,
+      cursor: page.nextUrl,
+      usage: view.usage,
+      balanceMinutes: await available(companyId),
+      events: q.cursor ? [] : journalEvents(app),
+    };
+  }
+
+  /** Export CSV du journal : toute la période et le filtre, numéros complets, JOURNAL_EXPORT_MAX appels au plus. */
+  async function journalExport(companyId, appId, q = {}) {
+    const app = await loadApp(companyId, appId);
+    const range = journalRange(q);
+    const t = await tw();
+    const rows = [];
+    let cursor = null;
+    let truncated = false;
+    try {
+      do {
+        const page = await journalPage(app, companyId, t, range, cursor, 1000, false);
+        rows.push(...page.rows);
+        cursor = page.nextUrl;
+        if (rows.length >= JOURNAL_EXPORT_MAX) { truncated = Boolean(cursor) || rows.length > JOURNAL_EXPORT_MAX; break; }
+      } while (cursor);
+    } catch (e) {
+      log.error?.(`[applications] export du journal illisible (${app._id}) : ${e?.message || e}`);
+      fail(502, 'APP_JOURNAL_FAILED', 'Le journal est momentanément illisible. Réessayez dans quelques minutes.');
+    }
+    const kept = rows.slice(0, JOURNAL_EXPORT_MAX);
+    const safe = String(app.name).normalize('NFD').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'application';
+    return { csv: journalCsv(kept, q.tz || 'Europe/Paris'), filename: `journal-${safe}.csv`, count: kept.length, truncated };
   }
 
   /**
@@ -678,6 +883,7 @@ export function createConnectedAppsService(overrides = {}) {
       if (app.lowBalanceAlertAt) { app.lowBalanceAlertAt = null; await app.save(); }
     } else if (balance > 0 && app.status === 'active' && !app.lowBalanceAlertAt) {
       app.lowBalanceAlertAt = deps.now();
+      event(app, 'low_balance', { minutes: balance });
       await app.save();
       await notify(app, 'low_balance', { available: balance });
       out.alerts += 1;
@@ -693,6 +899,8 @@ export function createConnectedAppsService(overrides = {}) {
       try {
         await t.releaseNumber(app.subaccountSid, n.sid);
         out.removedNumbers += 1;
+        event(app, 'number_removed', { phoneNumber: n.phoneNumber });
+        await app.save();
         log.error?.(`[applications] numéro acheté par l'application retiré (${app._id}) : ${n.phoneNumber} (${n.sid}).`);
         await notify(app, 'number_removed', { phoneNumber: n.phoneNumber });
       } catch (e) {
@@ -729,7 +937,7 @@ export function createConnectedAppsService(overrides = {}) {
     }
   }
 
-  return { list, create, addNumber, rotateSecret, suspend, resume, remove, syncApps };
+  return { list, create, addNumber, rotateSecret, suspend, resume, remove, syncApps, journal, journalExport };
 }
 
 let shared = null;

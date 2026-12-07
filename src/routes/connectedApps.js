@@ -6,6 +6,8 @@ import { authenticate } from '../middleware/auth.js';
 const router = express.Router();
 router.get('/', authenticate, c.list);
 router.post('/', authenticate, c.create);
+router.get('/:id/journal', authenticate, c.journal);
+router.get('/:id/journal.csv', authenticate, c.journalExport);
 router.post('/:id/secret', authenticate, c.rotateSecret);
 router.post('/:id/suspend', authenticate, c.suspend);
 router.post('/:id/resume', authenticate, c.resume);
