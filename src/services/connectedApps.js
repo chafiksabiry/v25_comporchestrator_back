@@ -3,9 +3,10 @@ import twilio from 'twilio';
 import { config } from '../config/env.js';
 import { TWILIO_READ_CONCURRENCY, debitMinutesClamped } from './minutesGrace.js';
 import {
-  CAP_ALERT_RATIO, INVOICE_REFRESH_MS, MAX_SEEN_SIDS, addToPeriod, amountCents, billingOf, billingView, checkBillingInput, invoiceFields, isPostpaid,
-  monthLabel, monthsToInvoice, overdueInvoice, periodOf, stripeBillingOps, POSTPAID_DEFAULTS,
+  CAP_ALERT_RATIO, INVOICE_REFRESH_MS, MAX_SEEN_SIDS, PRICING_VERSION, UNPRICED_FALLBACK_MS, addToPeriod, billingOf, billingView, checkBillingInput,
+  costMicro, eurCents, invoiceFields, isPostpaid, monthLabel, monthsToInvoice, overdueInvoice, periodOf, stripeBillingOps, POSTPAID_DEFAULTS,
 } from './connectedAppsPostpaid.js';
+import { ecbFx } from './ecbRates.js';
 import { stripeClient } from './stripeService.js';
 
 /**
@@ -391,7 +392,7 @@ export function twilioOpsFrom(client, mainAccountSid, { clientFor = (sid, token)
     releaseNumber: async (accountSid, pnSid) => { await acct(accountSid).incomingPhoneNumbers(pnSid).remove(); },
     // Appels terminés du sous-compte depuis `endTimeAfter` (GET /2010-04-01/Accounts/{sub}/Calls?Status=completed&EndTime>=…).
     listCalls: async (accountSid, { endTimeAfter }) => (await acct(accountSid).calls.list({ status: 'completed', endTimeAfter, limit: 1000 }))
-      .map((c) => ({ sid: c.sid, status: c.status, duration: c.duration, endTime: c.endTime, direction: c.direction })),
+      .map((c) => ({ sid: c.sid, status: c.status, duration: c.duration, endTime: c.endTime, direction: c.direction, price: c.price, priceUnit: c.priceUnit })),
     // Journal (07/12/2026) : une page d'appels du sous-compte, tous états, du plus récent au plus ancien
     // (GET /2010-04-01/Accounts/{sub}/Calls?StartTime>=…&StartTime<=…). `nextUrl` : page suivante rendue par Twilio, vérifiée par l'appelant.
     pageCalls: async (accountSid, { startTimeAfter, startTimeBefore, status, pageSize }, nextUrl) => {
@@ -425,6 +426,8 @@ export function defaultDeps() {
   return {
     // Factures postpayées (Stripe) : client Stripe chargé à la demande.
     billing: stripeBillingOps(() => stripeClient()),
+    // Taux BCE du jour (1 € = x $) pour le prix postpayé (coût Twilio × 1,3).
+    fx: ecbFx(),
     twilio: async () => {
       const { phoneNumberService } = await import('./phoneNumberService.js');
       return twilioOpsFrom(phoneNumberService.twilioClient, config.twilioAccountSid);
@@ -807,18 +810,20 @@ export function createConnectedAppsService(overrides = {}) {
   // Facturation postpayée (maquette maquette-postpaid validée le 07/12/2026)
   // -------------------------------------------------------------------------------------------------------------------------------
 
+  /** Montant TTC (centimes d'euro) du mois, estimé au dernier taux BCE connu (0 sans taux). */
+  const spentCents = (app, month) => eurCents(periodOf(app, month).costMicroUsd, app.billing?.fx?.usdPerEur) ?? 0;
+
   /** Pause due à la facturation postpayée : 'unpaid' (facture en retard), 'cap' (plafond atteint, option « pause »), ou null. */
   function postpaidBlock(app, now) {
     const b = billingOf(app);
     if (overdueInvoice(app, now, b.graceDays)) return 'unpaid';
-    const cur = periodOf(app, monthKey(now));
-    if (b.atCap === 'pause' && b.monthlyCapCents > 0 && amountCents(cur.minutes, b.pricePer30Cents) >= b.monthlyCapCents) return 'cap';
+    if (b.atCap === 'pause' && b.monthlyCapCents > 0 && spentCents(app, monthKey(now)) >= b.monthlyCapCents) return 'cap';
     return null;
   }
 
   /**
    * Réglages de facturation (titulaire) : prépayé, ou postpayé avec le client facturé, le plafond mensuel et le choix au plafond.
-   * Prix : tarif HARX (tranche de 30 minutes). Le client Stripe est créé (ou mis à jour) aussitôt.
+   * Prix : coût Twilio de chaque appel × 1,3, en euros au taux BCE. Le client Stripe est créé (ou mis à jour) aussitôt.
    */
   async function setBilling(companyId, appId, input) {
     const app = await loadApp(companyId, appId);
@@ -841,6 +846,8 @@ export function createConnectedAppsService(overrides = {}) {
         pricePer30Cents: Number(b.pricePer30Cents) > 0 ? b.pricePer30Cents : POSTPAID_DEFAULTS.pricePer30Cents,
         currency: b.currency || POSTPAID_DEFAULTS.currency, graceDays: Number(b.graceDays) > 0 ? b.graceDays : POSTPAID_DEFAULTS.graceDays,
         since: was === 'postpaid' && b.since ? b.since : deps.now(),
+        // Nouveau passage en postpayé : rien à recompter, déjà au calcul « coût Twilio × 1,3 ».
+        ...(was !== 'postpaid' ? { pricing: PRICING_VERSION } : {}),
       };
       if (was !== 'postpaid') event(app, 'billing_postpaid');
     } else {
@@ -851,9 +858,42 @@ export function createConnectedAppsService(overrides = {}) {
     return { app: appView(app, deps.now()) };
   }
 
-  /** Passage postpayé : appels comptés par mois de fin (sans toucher au solde), plafond, alerte 80 %, factures impayées. */
+  /**
+   * Mois non facturés comptés avec l'ancien calcul (tarif de 30 minutes) : recomptés au coût Twilio × 1,3 depuis le passage en
+   * postpayé. Les appels déjà comptés restent dans `repriceSids` (le compteur d'usage général n'est pas augmenté une 2e fois).
+   */
+  function migratePricing(app) {
+    if (app.billing.pricing === PRICING_VERSION) return;
+    const invoiced = new Set((app.billing.invoices || []).filter((i) => i.stripeInvoiceId && i.status !== 'draft').map((i) => i.month));
+    app.billing.periods = (app.billing.periods || []).filter((p) => invoiced.has(p.month));
+    app.billing.repriceSids = [...new Set([...(app.billing.repriceSids || []), ...(app.billing.seenSids || [])])].slice(-MAX_SEEN_SIDS);
+    app.billing.seenSids = [];
+    if (app.billing.since) app.usageCursor = new Date(app.billing.since);
+    app.billing.pricing = PRICING_VERSION;
+    log.log?.(`[applications] postpayé : mois non facturés recomptés au coût Twilio × 1,3 (${app._id}).`);
+  }
+
+  /** Coût moyen (micro-dollars) d'une minute : celui du mois, sinon de tous les mois gardés ; 0 s'il n'y en a aucun. */
+  function avgMinuteMicro(app, month) {
+    const p = periodOf(app, month);
+    if (p.minutes > 0 && p.costMicroUsd > 0) return p.costMicroUsd / p.minutes;
+    const all = (app.billing.periods || []).reduce((a, x) => ({ m: a.m + (Number(x.minutes) || 0), c: a.c + (Number(x.costMicroUsd) || 0) }), { m: 0, c: 0 });
+    return all.m > 0 ? all.c / all.m : 0;
+  }
+
+  /**
+   * Passage postpayé : appels comptés par mois de fin (sans toucher au solde), au coût Twilio × 1,3, plafond, alerte 80 %,
+   * factures impayées. Un appel est compté quand Twilio a donné son prix ; le curseur reste sur le premier appel sans prix
+   * (relu au passage suivant). Sans prix après 24 h, l'appel est compté au coût moyen de la minute du mois.
+   */
   async function postpaidPass(app, t, out, now, month) {
     const b = billingOf(app);
+    migratePricing(app);
+    try {
+      app.billing.fx = await deps.fx.usdPerEur();
+    } catch (e) {
+      log.warn?.(`[applications] taux BCE indisponible (${app._id}), dernier taux connu gardé : ${e?.message || e}`);
+    }
     if (!app.usageCursor) {
       app.usageCursor = now;
     } else {
@@ -863,21 +903,41 @@ export function createConnectedAppsService(overrides = {}) {
         .filter((c) => c.status === 'completed' && c.endTime && new Date(c.endTime) >= from)
         .sort((x, y) => new Date(x.endTime) - new Date(y.endTime));
       const seen = new Set(app.billing.seenSids || []);
+      const reprice = new Set(app.billing.repriceSids || []);
       let cursor = since;
+      let firstUnpriced = null;
+      let unpriced = 0;
       for (const c of calls) {
+        const end = new Date(c.endTime);
         const minutes = billedMinutes(c.duration);
         if (minutes > 0 && !seen.has(c.sid)) {
-          const m = monthKey(new Date(c.endTime));
-          addToPeriod(app, m, minutes);
+          const m = monthKey(end);
+          let cost = costMicro(c.price);
+          if (cost === null && now.getTime() - end.getTime() >= UNPRICED_FALLBACK_MS) {
+            cost = Math.round(avgMinuteMicro(app, m) * minutes);
+            log.warn?.(`[applications] postpayé : appel ${c.sid} sans prix Twilio après 24 h, compté au coût moyen (${app._id}).`);
+          }
+          if (cost === null) {
+            unpriced += 1;
+            if (!firstUnpriced) firstUnpriced = end;
+            continue;
+          }
+          addToPeriod(app, m, minutes, cost);
           seen.add(c.sid);
-          if (m === month) app.usage = { month, minutes: (Number(app.usage.minutes) || 0) + minutes, calls: (Number(app.usage.calls) || 0) + 1 };
-          out.postpaidMinutes = (out.postpaidMinutes || 0) + minutes;
+          if (reprice.has(c.sid)) reprice.delete(c.sid);
+          else {
+            if (m === month) app.usage = { month, minutes: (Number(app.usage.minutes) || 0) + minutes, calls: (Number(app.usage.calls) || 0) + 1 };
+            out.postpaidMinutes = (out.postpaidMinutes || 0) + minutes;
+          }
         }
-        const end = new Date(c.endTime);
-        if (end > cursor) cursor = end;
+        if (!firstUnpriced && end > cursor) cursor = end;
       }
-      app.usageCursor = cursor;
+      // Curseur gardé sur le premier appel sans prix (relu au passage suivant, recouvrement de 15 min).
+      app.usageCursor = firstUnpriced ? (firstUnpriced > since ? firstUnpriced : since) : cursor;
       app.billing.seenSids = [...seen].slice(-MAX_SEEN_SIDS);
+      app.billing.repriceSids = [...reprice].slice(-MAX_SEEN_SIDS);
+      app.billing.unpricedCount = unpriced;
+      app.billing.unpricedSince = firstUnpriced;
     }
     await refreshInvoices(app, now);
     await app.save();
@@ -885,7 +945,7 @@ export function createConnectedAppsService(overrides = {}) {
     // Pause / reprise
     const block = postpaidBlock(app, now);
     const cur = periodOf(app, month);
-    const spent = amountCents(cur.minutes, b.pricePer30Cents);
+    const spent = spentCents(app, month);
     if (app.status === 'active' && block) {
       await setStatus(app, 'suspended', block);
       out.suspended += 1;
@@ -936,19 +996,27 @@ export function createConnectedAppsService(overrides = {}) {
     const b = billingOf(app);
     const customerId = app.billing?.stripeCustomerId;
     if (!customerId) { log.error?.(`[applications] facture non émise (${app._id}) : pas de client Stripe.`); return; }
+    // Taux BCE du jour de la facture (1 € = x $) ; sans taux, la facture attend le passage suivant.
+    let fx = null;
+    try { fx = await deps.fx.usdPerEur(); } catch (e) { log.error?.(`[applications] facture postpayée reportée (${app._id}) : taux BCE indisponible : ${e?.message || e}`); }
     for (const month of months) {
       try {
         app.billing.invoices = app.billing.invoices || [];
         let inv = app.billing.invoices.find((i) => i.month === month);
-        const minutes = periodOf(app, month).minutes;
+        const { minutes, costMicroUsd } = periodOf(app, month);
         if (!inv) {
+          if (!fx) continue;
           const created = await deps.billing.createInvoice({ customerId, month, appId: app._id, companyId: app.companyId, appName: app.name, currency: b.currency, daysUntilDue: POSTPAID_DEFAULTS.daysUntilDue });
-          app.billing.invoices.push({ month, minutes, ...invoiceFields(created), lineAdded: false });
+          app.billing.invoices.push({ month, minutes, costMicroUsd, fxRate: fx.usdPerEur, fxDate: fx.date, amountCents: eurCents(costMicroUsd, fx.usdPerEur), ...invoiceFields(created), lineAdded: false });
           await app.save();
           inv = app.billing.invoices.find((i) => i.month === month);
         }
+        if (!inv.lineAdded && !Number.isFinite(inv.amountCents)) {
+          if (!fx) continue;
+          Object.assign(inv, { minutes, costMicroUsd, fxRate: fx.usdPerEur, fxDate: fx.date, amountCents: eurCents(costMicroUsd, fx.usdPerEur) });
+        }
         if (!inv.lineAdded) {
-          await deps.billing.addLine({ customerId, invoiceId: inv.stripeInvoiceId, month, appId: app._id, appName: app.name, minutes, pricePer30Cents: b.pricePer30Cents, currency: b.currency });
+          await deps.billing.addLine({ customerId, invoiceId: inv.stripeInvoiceId, month, appId: app._id, appName: app.name, minutes: inv.minutes, amountCents: inv.amountCents, currency: b.currency });
           inv.lineAdded = true;
           await app.save();
         }

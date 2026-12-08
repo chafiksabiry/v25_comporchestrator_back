@@ -31,7 +31,9 @@ const eventSchema = new mongoose.Schema({
 }, { _id: false });
 
 // Facturation postpayée (maquette maquette-postpaid validée le 07/12/2026) : consommation par mois, factures Stripe au client.
-const periodSchema = new mongoose.Schema({ month: String, minutes: { type: Number, default: 0 }, calls: { type: Number, default: 0 } }, { _id: false });
+const periodSchema = new mongoose.Schema({ month: String, minutes: { type: Number, default: 0 }, calls: { type: Number, default: 0 },
+  // Coût Twilio du mois en micro-dollars (jamais montré au client).
+  costMicroUsd: { type: Number, default: 0 } }, { _id: false });
 const invoiceSchema = new mongoose.Schema({
   month: { type: String, required: true },
   stripeInvoiceId: { type: String, default: null },
@@ -40,6 +42,11 @@ const invoiceSchema = new mongoose.Schema({
   // Stripe : draft, open, paid, void, uncollectible.
   status: { type: String, default: 'draft' },
   minutes: { type: Number, default: 0 },
+  // Prix postpayé (coût Twilio × 1,3) arrêté à l'émission : coût, taux BCE du jour (1 € = x $), montant TTC de la ligne.
+  costMicroUsd: { type: Number, default: null },
+  fxRate: { type: Number, default: null },
+  fxDate: { type: String, default: null },
+  amountCents: { type: Number, default: null },
   totalCents: { type: Number, default: null },
   currency: { type: String, default: null },
   hostedUrl: { type: String, default: null },
@@ -61,6 +68,12 @@ const billingSchema = new mongoose.Schema({
   periods: { type: [periodSchema], default: [] },
   // Appels déjà comptés en postpayé (relecture avec recouvrement) : SID seulement.
   seenSids: { type: [String], default: [] },
+  // Calcul du prix ('cost_x1.3') ; appels à recompter après changement de calcul ; dernier taux BCE ; appels sans prix Twilio.
+  pricing: { type: String, default: null },
+  repriceSids: { type: [String], default: [] },
+  fx: { usdPerEur: { type: Number, default: null }, date: { type: String, default: null } },
+  unpricedCount: { type: Number, default: 0 },
+  unpricedSince: { type: Date, default: null },
   invoices: { type: [invoiceSchema], default: [] },
 }, { _id: false });
 

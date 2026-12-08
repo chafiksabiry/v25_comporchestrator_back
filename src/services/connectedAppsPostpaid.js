@@ -5,8 +5,10 @@
  * Ses minutes (même décompte qu'en prépayé : 1 minute entamée = 1 minute) sont additionnées par mois (UTC, mois de FIN de l'appel) et
  * facturées au CLIENT de l'application le 1er du mois suivant, par une facture Stripe (envoi Stripe, payable à 30 jours, carte, SEPA
  * ou virement selon les moyens actifs du compte Stripe).
- *  - Prix TTC, aucune taxe ajoutée (décision du fondateur du 07/12/2026, option 1) : tarif HARX de la tranche de 30 minutes (5 €),
- *    soit 0,1667 € la minute. Jamais de Stripe Tax sur ces factures.
+ *  - Prix (décision du fondateur du 07/12/2026, maquette postpaid-v2 validée) : COÛT TWILIO de chaque appel × 1,3, converti en
+ *    euros au taux de référence BCE du jour de la facture. TTC, aucune taxe ajoutée (jamais de Stripe Tax). Le coût Twilio, le
+ *    coefficient et le taux ne sont JAMAIS montrés au client (ni portail, ni facture, ni e-mail) : seulement des montants en euros.
+ *  - Un appel est compté quand Twilio a donné son prix ; sans prix après 24 h, il est compté au prix moyen de la minute du mois.
  *  - Plafond mensuel (défaut 300 €) : au plafond, l'application est mise en pause (ou le titulaire seulement prévenu, au choix).
  *    Alerte par e-mail à 80 % du plafond, au titulaire et au client (une fois par mois).
  *  - Facture impayée 15 jours après l'échéance : application en pause, titulaire prévenu ; reprise dès que la facture est payée.
@@ -24,6 +26,12 @@ export const MAX_PERIODS = 13;
 export const MAX_SEEN_SIDS = 5000;
 /** État d'une facture relu chez Stripe au plus toutes les heures. */
 export const INVOICE_REFRESH_MS = 60 * 60 * 1000;
+/** Prix de vente postpayé = coût Twilio × 1,3. */
+export const POSTPAID_MARKUP = 1.3;
+/** Appel encore sans prix Twilio après 24 h : compté au prix moyen de la minute. */
+export const UNPRICED_FALLBACK_MS = 24 * 60 * 60 * 1000;
+/** Version du calcul : 'cost_x1.3' (les mois non facturés comptés avant cette version sont recomptés). */
+export const PRICING_VERSION = 'cost_x1.3';
 
 const MONTHS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
 /** 'AAAA-MM' → « décembre 2026 ». */
@@ -31,10 +39,18 @@ export const monthLabel = (month) => { const [y, m] = String(month).split('-').m
 /** Début (UTC) du mois suivant 'AAAA-MM'. */
 export const nextMonthStart = (month) => { const [y, m] = String(month).split('-').map(Number); return new Date(Date.UTC(y, m, 1)); };
 
-/** Montant TTC (centimes) de `minutes` au prix de la tranche de 30 minutes. */
-export const amountCents = (minutes, pricePer30Cents = POSTPAID_DEFAULTS.pricePer30Cents) => Math.round((Number(minutes) || 0) * (Number(pricePer30Cents) || 0) / 30);
-/** Prix unitaire par minute (centimes, décimal, pour Stripe `unit_amount_decimal`). */
-export const unitAmountDecimal = (pricePer30Cents = POSTPAID_DEFAULTS.pricePer30Cents) => (Number(pricePer30Cents) / 30).toFixed(10).replace(/0+$/, '').replace(/\.$/, '');
+/** Coût Twilio d'un appel (prix négatif, ex. '-0.04040') → micro-dollars (entier positif) ; null si pas encore de prix. */
+export function costMicro(price) {
+  if (price === null || price === undefined || price === '') return null;
+  const n = Math.abs(Number(price));
+  return Number.isFinite(n) ? Math.round(n * 1e6) : null;
+}
+/** Prix de vente TTC (centimes d'euro) d'un coût Twilio en micro-dollars, au taux `usdPerEur` (1 € = x $). null sans taux. */
+export function eurCents(costMicroUsd, usdPerEur) {
+  const r = Number(usdPerEur);
+  if (!(r > 0)) return null;
+  return Math.round((Number(costMicroUsd) || 0) * POSTPAID_MARKUP / r / 1e4);
+}
 
 export const isPostpaid = (app) => app?.billing?.mode === 'postpaid';
 
@@ -55,23 +71,32 @@ export function billingOf(app) {
 /** Consommation postpayée d'un mois (zéro s'il n'y en a pas). */
 export function periodOf(app, month) {
   const p = (app?.billing?.periods || []).find((x) => x.month === month);
-  return { month, minutes: Number(p?.minutes) || 0, calls: Number(p?.calls) || 0 };
+  return { month, minutes: Number(p?.minutes) || 0, calls: Number(p?.calls) || 0, costMicroUsd: Number(p?.costMicroUsd) || 0 };
 }
 
-/** Ajoute un appel au mois `month` (crée le mois au besoin ; garde les MAX_PERIODS plus récents). */
-export function addToPeriod(app, month, minutes) {
-  const periods = [...(app.billing.periods || [])].map((p) => ({ month: p.month, minutes: Number(p.minutes) || 0, calls: Number(p.calls) || 0 }));
+/** Montant TTC (centimes d'euro) d'un mois au taux `usdPerEur` ; null sans taux. */
+export const periodAmountCents = (app, month, usdPerEur) => eurCents(periodOf(app, month).costMicroUsd, usdPerEur);
+
+/** Ajoute un appel (minutes et coût Twilio) au mois `month` (crée le mois au besoin ; garde les MAX_PERIODS plus récents). */
+export function addToPeriod(app, month, minutes, costMicroUsd = 0) {
+  const periods = [...(app.billing.periods || [])].map((p) => ({ month: p.month, minutes: Number(p.minutes) || 0, calls: Number(p.calls) || 0, costMicroUsd: Number(p.costMicroUsd) || 0 }));
   const p = periods.find((x) => x.month === month);
-  if (p) { p.minutes += minutes; p.calls += 1; } else periods.push({ month, minutes, calls: 1 });
+  if (p) { p.minutes += minutes; p.calls += 1; p.costMicroUsd += costMicroUsd; } else periods.push({ month, minutes, calls: 1, costMicroUsd });
   periods.sort((a, b) => (a.month < b.month ? -1 : 1));
   app.billing.periods = periods.slice(-MAX_PERIODS);
 }
 
-/** Mois terminés, avec des minutes, sans facture encore émise, dont la facture peut partir à `now`. */
+/**
+ * Mois terminés, avec des minutes, sans facture encore émise, dont la facture peut partir à `now`. Un mois qui a encore des appels
+ * sans prix Twilio (`billing.unpricedSince`) attend : la facture part dès que ces prix sont connus (ou au plus tard après 24 h).
+ */
 export function monthsToInvoice(app, now) {
   const done = new Set((app?.billing?.invoices || []).filter((i) => i.stripeInvoiceId && i.status !== 'draft').map((i) => i.month));
+  const u = app?.billing?.unpricedSince ? new Date(app.billing.unpricedSince) : null;
+  const waitFrom = u && !Number.isNaN(u.getTime()) ? `${u.getUTCFullYear()}-${String(u.getUTCMonth() + 1).padStart(2, '0')}` : null;
   return (app?.billing?.periods || [])
     .filter((p) => Number(p.minutes) > 0 && !done.has(p.month) && now.getTime() >= nextMonthStart(p.month).getTime() + INVOICE_DELAY_MS)
+    .filter((p) => !waitFrom || p.month < waitFrom)
     .map((p) => p.month);
 }
 
@@ -100,15 +125,25 @@ export function checkBillingInput(input = {}) {
   return { value: { mode, customer: { name, email, country, vatNumber }, monthlyCapCents: cap, atCap } };
 }
 
-/** Vue « facturation » renvoyée au portail. */
+/**
+ * Vue « facturation » renvoyée au portail. Jamais de coût Twilio, de coefficient ni de taux : seulement des montants en euros
+ * (estimés au dernier taux BCE connu pendant le mois), et le prix moyen de la minute du mois.
+ */
 export function billingView(app, now) {
   const b = billingOf(app);
   const month = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
-  const cur = periodOf(app, month);
+  const { costMicroUsd, ...cur } = periodOf(app, month);
+  const rate = app?.billing?.fx?.usdPerEur;
+  const amount = eurCents(costMicroUsd, rate);
+  const { pricePer30Cents: _unused, ...shown } = b;
   return {
-    ...b,
-    unitPriceCents: Number(unitAmountDecimal(b.pricePer30Cents)),
-    current: { ...cur, amountCents: amountCents(cur.minutes, b.pricePer30Cents) },
+    ...shown,
+    current: {
+      ...cur,
+      amountCents: amount ?? 0,
+      avgMinuteCents: amount !== null && cur.minutes > 0 ? Math.round((amount / cur.minutes) * 100) / 100 : null,
+      pendingCalls: Number(app?.billing?.unpricedCount) || 0,
+    },
     nextInvoiceAt: b.mode === 'postpaid' ? nextMonthStart(month).toISOString() : null,
     since: app?.billing?.since || null,
     invoices: (app?.billing?.invoices || []).filter((i) => i.stripeInvoiceId).slice().reverse().map((i) => ({
@@ -158,17 +193,17 @@ export function stripeBillingOps(getStripe) {
     async createInvoice({ customerId, month, appId, companyId, appName, currency, daysUntilDue }) {
       return getStripe().invoices.create({
         customer: customerId, collection_method: 'send_invoice', days_until_due: daysUntilDue, currency: String(currency).toLowerCase(),
-        auto_advance: false, description: `Minutes d'appel ${appName} — ${monthLabel(month)}`, automatic_tax: { enabled: false },
+        auto_advance: false, description: `Appels ${appName} — ${monthLabel(month)}`, automatic_tax: { enabled: false },
         metadata: { purpose: 'connected_app_postpaid', connectedAppId: String(appId), companyId: String(companyId), month },
       }, { idempotencyKey: `harx-app-invoice-${appId}-${month}` });
     },
-    async addLine({ customerId, invoiceId, month, appId, appName, minutes, pricePer30Cents, currency }) {
+    /** Une ligne : « Appels {app} — {mois} ({n} min) », montant TTC en euros (ni coût Twilio, ni coefficient, ni taux). */
+    async addLine({ customerId, invoiceId, month, appId, appName, minutes, amountCents: cents, currency }) {
       await getStripe().invoiceItems.create({
-        customer: customerId, invoice: invoiceId, quantity: minutes, unit_amount_decimal: unitAmountDecimal(pricePer30Cents), currency: String(currency).toLowerCase(),
-        description: `Minutes d'appel ${appName} — ${monthLabel(month)}`,
-      }, { idempotencyKey: `harx-app-invoice-line-${appId}-${month}` });
+        customer: customerId, invoice: invoiceId, amount: cents, currency: String(currency).toLowerCase(),
+        description: `Appels ${appName} — ${monthLabel(month)} (${minutes} min)`,
+      }, { idempotencyKey: `harx-app-invoice-line-${appId}-${month}-v2` });
     },
-    /** Finalise puis envoie la facture au client (e-mail Stripe). */
     async finalizeAndSend(invoiceId) {
       const stripe = getStripe();
       let inv = await stripe.invoices.retrieve(invoiceId);
