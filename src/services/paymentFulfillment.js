@@ -7,6 +7,8 @@ import WalletCompanyEntry from '../models/WalletCompanyEntry.js';
 import { notifyCompany } from './companyNotificationService.js';
 import { creditBundle } from './bundlePurchase.js';
 import { stripeSessionMismatch } from './paymentVerification.js';
+import { formatAmountLabel } from './purchaseCurrency.js';
+import { creditCentsOf } from './nomadCredit.js';
 
 export async function fulfillWalletDeposit(payment) {
   const euros = Number((payment.amount / 100).toFixed(2));
@@ -59,16 +61,18 @@ export async function fulfillMinutesPurchase(payment) {
   if (!wallet) {
     wallet = new MinutesCompany({ companyId: payment.companyId, minutes: 0 });
   }
-  wallet.minutes = Number((wallet.minutes + minutes).toFixed(2));
-  wallet.purchasedMinutes = Number(((wallet.purchasedMinutes || 0) + minutes).toFixed(2));
+  wallet.minutes = Number((wallet.minutes + minutes).toFixed(4));
+  wallet.purchasedMinutes = Number(((wallet.purchasedMinutes || 0) + minutes).toFixed(4));
   await wallet.save();
 
   await notifyCompany({
     companyId: payment.companyId,
     key: `payment-${payment._id}`,
     kind: 'minutes',
-    title: 'Minutes ajoutées',
-    message: `${minutes.toLocaleString('fr-FR')} minutes d'appel ont été ajoutées. Total : ${wallet.minutes.toLocaleString('fr-FR')} min.`,
+    ...(payment.meta?.creditCents
+      // Crédit d'appels NOMAD (10/12/2026) : montants en argent (0,11 la minute), jamais de minutes affichées.
+      ? { title: 'Crédit d’appels ajouté', message: `${formatAmountLabel(Number(payment.meta.creditCents), payment.currency)} ajoutés à votre crédit d’appels. Total : ${formatAmountLabel(creditCentsOf(wallet.minutes), payment.currency)}.` }
+      : { title: 'Minutes ajoutées', message: `${minutes.toLocaleString('fr-FR')} minutes d'appel ont été ajoutées. Total : ${wallet.minutes.toLocaleString('fr-FR')} min.` }),
     actionPath: '/dashboard/minutes',
   });
 

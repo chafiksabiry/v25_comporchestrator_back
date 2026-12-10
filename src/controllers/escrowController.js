@@ -27,6 +27,7 @@ import { planCreditCharging } from '../services/creditCoefficient.js';
 import { guardCompanyAccess } from '../middleware/companyGuard.js';
 import { guardAgentSelf } from '../middleware/agentGuard.js';
 import { debitMinutesClamped, releaseForChargedKeys } from '../services/minutesGrace.js';
+import { isInboundCall } from '../services/nomadCredit.js';
 
 const OWNER_ONLY = { ownerOnly: true };
 const OWN_COMPANY_OWNER = { ownerOnly: true, ownCompany: true };
@@ -906,7 +907,8 @@ export async function chargeCallMinutes(companyId, call) {
   // Billing rule: any started minute is billed in full (10s → 1 min, 1m02s → 2 min).
   // B.1 : débit atomique et idempotent (chargedCallSids), borné par le solde : jamais sous zéro, la grâce n'est pas facturée.
   const durationMinutes = Math.ceil(durationSeconds / 60);
-  const done = await debitMinutesClamped({ companyId, keys: [callKey], cost: durationMinutes, seconds: durationSeconds });
+  // NOMAD (10/12/2026) : un appel reçu est d'abord pris sur les minutes reçues incluses du mois.
+  const done = await debitMinutesClamped({ companyId, keys: [callKey], cost: durationMinutes, seconds: durationSeconds, included: isInboundCall(call) ? durationMinutes : 0 });
   // B.1 : la réservation de l'appel est rendue au moment de son débit (idempotent).
   if (done?.wallet) await releaseForChargedKeys([callKey]);
   return Boolean(done?.wallet);
@@ -954,6 +956,7 @@ export async function syncMinutesFromCalls(companyId) {
     // here so the wallet stays in sync with the per-call invoicing.
     let addedSeconds = 0;
     let addedMinutes = 0;
+    let inboundMinutes = 0;
     const newKeys = [];
     const seen = new Set();
     for (const c of calls) {
@@ -965,14 +968,16 @@ export async function syncMinutesFromCalls(companyId) {
       if (secs <= 0) continue;
       addedSeconds += secs;
       // Minute entamée arrondie à la minute supérieure, PUIS multipliée par les crédits de la zone (1 ou N).
-      addedMinutes += Math.ceil(secs / 60) * charging.factorOf(c);
+      const cost = Math.ceil(secs / 60) * charging.factorOf(c);
+      addedMinutes += cost;
+      if (isInboundCall(c)) inboundMinutes += cost;
       newKeys.push(key);
     }
 
     if (newKeys.length === 0) return;
     // Garde atomique : si une lecture concurrente a déjà inscrit l'un de ces appels, on ne débite pas deux fois
     // (les appels restants seront repris à la lecture suivante). B.1 : débit borné par le solde (jamais sous zéro, grâce gratuite).
-    const done = await debitMinutesClamped({ companyId, keys: newKeys, cost: addedMinutes, seconds: addedSeconds, batch: true });
+    const done = await debitMinutesClamped({ companyId, keys: newKeys, cost: addedMinutes, seconds: addedSeconds, batch: true, included: inboundMinutes });
     // B.1 : les réservations des appels débités sont rendues au moment du débit (idempotent).
     if (done?.wallet) await releaseForChargedKeys(newKeys);
   } catch (err) {

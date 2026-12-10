@@ -230,11 +230,12 @@ export function buildSmsRows({ payments, messages }) {
   }
   for (const m of messages || []) {
     const charged = Number(m.charged);
-    if (m.direction !== 'outbound' || !(charged > 0) || m.refundedAt) continue;
+    // SMS reçus décomptés : NOMAD au crédit d'appels (10/12/2026) seulement.
+    if (!['outbound', 'inbound'].includes(m.direction) || !(charged > 0) || m.refundedAt) continue;
     rows.push(row({
       id: `sms:${String(m._id)}`, type: 'sms', date: isoOrNull(m.createdAt), nature: 'consommation', quantity: -charged,
       reference: {
-        direction: 'outbound', counterpart: maskCounterpart(m.counterpart), parts: Number(m.parts) > 0 ? Number(m.parts) : charged, charged,
+        direction: m.direction, counterpart: maskCounterpart(m.counterpart), parts: Number(m.parts) > 0 ? Number(m.parts) : charged, charged,
         ratePerPart: Number(m.ratePerPart) > 0 ? Number(m.ratePerPart) : 1, ...(m.destinationIso ? { destinationIso: str(m.destinationIso) } : {}), status: str(m.status),
       },
       source: 'sms',

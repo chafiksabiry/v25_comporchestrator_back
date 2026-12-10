@@ -57,6 +57,7 @@ beforeEach(() => {
     if (ne !== undefined && N.chargedCallSids.includes(ne)) return null;
     if (nin && nin.some((k) => N.chargedCallSids.includes(k))) return null;
     for (const [k, v] of Object.entries(update.$inc || {})) N[k] = (N[k] || 0) + v;
+    for (const [k, v] of Object.entries(update.$set || {})) N[k] = v;
     for (const [k, v] of Object.entries(update.$addToSet || {})) for (const x of v.$each || [v]) if (!N[k].includes(x)) N[k].push(x);
     return clone(N);
   };
@@ -207,7 +208,7 @@ test('webhook : solde de 3 minutes = 3 minutes d\'appel ; solde nul : message hi
   assert.equal(said(await webhook(FR)), 'Solde de minutes insuffisant.');
 });
 
-test('webhook : même décompte pour les offres CLOUD (NOMAD : voir les 120 minutes incluses, test suivant)', async () => {
+test('webhook : même décompte pour les offres CLOUD (NOMAD : voir les minutes reçues incluses, test suivant)', async () => {
   for (const tier of ['accueil', 'full_scope', 'multi_clients']) {
     meta = { harx_product: 'callcenter', callcenter_tier: tier };
     N = wallet(3); assert.equal(timeLimit(await webhook(FR)), 180, tier);
@@ -215,12 +216,15 @@ test('webhook : même décompte pour les offres CLOUD (NOMAD : voir les 120 minu
   }
 });
 
-test('NOMAD : 120 minutes incluses accordées (au lieu de 30), quelle que soit la métadonnée ; NOMAD Traveler : 30', async () => {
-  for (const [tier, included] of [['nomad_solo', 120], ['nomad_traveler', 30]]) {
-    meta = { harx_product: 'callcenter', callcenter_tier: tier, 'COMMUNICATION MINUTES Included': '30' };
-    N = wallet(0);
-    assert.equal(timeLimit(await webhook(FR)), included * 60, tier);
-  }
+test('NOMAD : 15 minutes incluses pour les appels REÇUS seulement (10/12/2026) ; NOMAD Traveler : 30 minutes au crédit', async () => {
+  meta = { harx_product: 'callcenter', callcenter_tier: 'nomad_traveler', 'COMMUNICATION MINUTES Included': '30' };
+  N = wallet(0);
+  assert.equal(timeLimit(await webhook(FR)), 30 * 60, 'nomad_traveler');
+  meta = { harx_product: 'callcenter', callcenter_tier: 'nomad_solo', 'COMMUNICATION MINUTES Included': '30' };
+  N = wallet(0);
+  assert.doesNotMatch(await webhook(FR), /<Dial/, 'NOMAD : crédit d\'appels à 0, l\'appel passé est refusé');
+  assert.equal(N.minutes, 0, 'les minutes incluses ne vont pas au crédit d\'appels');
+  assert.equal(N.includedInboundMinutes, 15, 'minutes reçues incluses');
 });
 
 test('pré-contrôle : une minute entière suffit, quelle que soit la destination ; plus de message « 1 minute = N crédits »', async () => {

@@ -4,6 +4,7 @@ import { smsSegments, MAX_SMS_PARTS } from './smsSegments.js';
 import { COUNTRY_CATALOG, callingInfoOf, checkDestination, countryPrefixOf, toStrictE164 } from './outboundDestinations.js';
 import { smsStatusCallbackUrl, syncLineSms } from './smsLine.js';
 import { maskNumber } from './inboundWebhook.js';
+import { isNomadCreditCompany } from './nomadCredit.js';
 
 /**
  * SMS d'une ligne HARX (maquette SMS validée par le fondateur le 28/11/2026) : règles de gestion en un seul endroit.
@@ -18,7 +19,9 @@ import { maskNumber } from './inboundWebhook.js';
  *    (checkDestination). 1 SMS du solde par partie.
  *  - Un envoi refusé par Twilio (erreur à l'envoi ou statut `failed`) rend ses SMS une seule fois (`refundedAt`).
  *  - Conversations conservées par entreprise et par ligne ; le nom du contact HARX remplace le numéro.
- * Dépendances injectables (`deps`) pour les tests : modèles, client Twilio, notifications.
+ *  - NOMAD (10/12/2026, « coût SMS = coût minute ») : le solde est le crédit d'appels (minutes) ; chaque partie envoyée OU reçue décompte
+ *    1 minute ; un SMS reçu n'est jamais refusé (débit borné par le solde, jamais négatif).
+ * Dépendances injectables (`deps`) pour les tests : modèles, client Twilio, notifications, `creditMode`.
  */
 export const SMS_TAG = '[sms]';
 export const SMS_NO_LINE = 'SMS_NO_LINE';
@@ -138,7 +141,23 @@ export async function lineHasSms(line, deps = {}) {
   }
 }
 
+/** Société NOMAD au crédit d'appels : ses SMS sont décomptés de ses minutes (1 partie = 1 minute). */
+async function creditModeOf(companyId, deps) {
+  if (typeof deps.creditMode === 'boolean') return deps.creditMode;
+  return isNomadCreditCompany(companyId, deps);
+}
+
+async function minutesWallet(deps) {
+  if (deps.MinutesCompany) return deps.MinutesCompany;
+  return (await import('../models/MinutesCompany.js')).default;
+}
+
 export async function smsBalance(companyId, deps = {}) {
+  if (await creditModeOf(companyId, deps)) {
+    const Wallet = await minutesWallet(deps);
+    const w = await Wallet.findOne({ companyId: oid(companyId) }).lean();
+    return { sms: Math.max(0, Math.floor(Number(w?.minutes) || 0)), purchasedSms: 1, credit: true };
+  }
   const { SmsCompany } = await models(deps);
   const w = await SmsCompany.findOne({ companyId: oid(companyId) }).lean();
   return { sms: Math.max(0, Number(w?.sms) || 0), purchasedSms: Number(w?.purchasedSms) || 0 };
@@ -146,6 +165,11 @@ export async function smsBalance(companyId, deps = {}) {
 
 /** Débit atomique : `n` SMS si le solde le permet, sinon null (rien n'est débité). */
 export async function debitSms(companyId, n, deps = {}) {
+  if (await creditModeOf(companyId, deps)) {
+    const Wallet = await minutesWallet(deps);
+    const w = await Wallet.findOneAndUpdate({ companyId: oid(companyId), minutes: { $gte: n } }, { $inc: { minutes: -n } }, { new: true }).lean();
+    return w ? { ...w, sms: Math.max(0, Math.floor(Number(w.minutes) || 0)) } : null;
+  }
   const { SmsCompany } = await models(deps);
   return SmsCompany.findOneAndUpdate(
     { companyId: oid(companyId), sms: { $gte: n } },
@@ -156,6 +180,10 @@ export async function debitSms(companyId, n, deps = {}) {
 
 /** Crédit (pack acheté, ou SMS rendus). */
 export async function creditSms(companyId, n, { purchased = false } = {}, deps = {}) {
+  if (!purchased && (await creditModeOf(companyId, deps))) {
+    const Wallet = await minutesWallet(deps);
+    return Wallet.findOneAndUpdate({ companyId: oid(companyId) }, { $inc: { minutes: n } }, { new: true }).lean();
+  }
   const { SmsCompany } = await models(deps);
   return SmsCompany.findOneAndUpdate(
     { companyId: oid(companyId) },
@@ -397,6 +425,22 @@ export async function recordInbound({ To, From, Body, MessageSid, NumSegments } 
   );
   const inserted = Boolean(r.upsertedCount);
   if (inserted) {
+    // NOMAD (10/12/2026) : 1 minute du crédit par partie reçue, bornée par le solde (le SMS est toujours reçu).
+    if (await creditModeOf(line.companyId, deps)) {
+      try {
+        const Wallet = await minutesWallet(deps);
+        const parts = Number(NumSegments) || seg.parts || 1;
+        for (let i = 0; i < 3; i += 1) {
+          const w = await Wallet.findOne({ companyId: line.companyId }).lean();
+          const debit = Math.min(parts, Math.max(0, Math.floor(Number(w?.minutes) || 0)));
+          if (!w || debit <= 0) break;
+          const done = await Wallet.findOneAndUpdate({ companyId: line.companyId, minutes: w.minutes }, { $inc: { minutes: -debit } }, { new: true }).lean();
+          if (done) { await SmsMessage.updateOne({ twilioSid: sid }, { $set: { charged: debit } }); break; }
+        }
+      } catch (e) {
+        console.warn(`${SMS_TAG} SMS reçu non décompté :`, e?.message || e);
+      }
+    }
     const created = await SmsMessage.findOne({ twilioSid: sid }).lean();
     const names = await contactNames(line.companyId, [from], deps);
     const name = names.get(from)?.name || '';

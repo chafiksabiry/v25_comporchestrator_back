@@ -17,6 +17,7 @@ export const MESSAGES = Object.freeze({
   premium_rate: 'Les numéros surtaxés ou à valeur ajoutée ne peuvent pas être appelés.',
   invalid_number: 'Numéro invalide. Saisissez-le au format international, par exemple +33 6 12 34 56 78.',
   unknown_country: 'Les appels vers ce pays ne sont pas pris en charge.',
+  out_of_tariff: 'Ce numéro (numéro spécial, surtaxé, personnel ou destination hors tarif) n’est pas disponible avec HARX Nomad.',
 });
 
 /** Messages anglais (additifs) des mêmes refus : `messageEn` ; le français de `MESSAGES` reste dans `message`. */
@@ -26,6 +27,7 @@ export const MESSAGES_EN = Object.freeze({
   premium_rate: 'Premium-rate and value-added numbers cannot be called.',
   invalid_number: 'Invalid number. Enter it in international format, for example +1 415 555 2671.',
   unknown_country: 'Calls to this country are not supported.',
+  out_of_tariff: 'This number (special, premium-rate, personal or out-of-tariff destination) is not available with HARX Nomad.',
 });
 
 /** Mêmes refus en espagnol et en arabe (`messageEs`, `messageAr`) : le portail affiche la langue de l'interface. */
@@ -35,6 +37,7 @@ export const MESSAGES_ES = Object.freeze({
   premium_rate: 'No se pueden llamar números de tarificación adicional ni números cortos.',
   invalid_number: 'Número no válido. Introdúzcalo en formato internacional, por ejemplo +34 612 34 56 78.',
   unknown_country: 'No se admiten llamadas a este país.',
+  out_of_tariff: 'Este número (especial, de tarificación adicional, personal o destino fuera de tarifa) no está disponible con HARX Nomad.',
 });
 export const MESSAGES_AR = Object.freeze({
   not_line_country: 'من خطّك، يمكنك الاتصال فقط بأرقام بلده ({prefix}).',
@@ -42,6 +45,7 @@ export const MESSAGES_AR = Object.freeze({
   premium_rate: 'لا يمكن الاتصال بالأرقام ذات التعرفة الإضافية أو الأرقام القصيرة.',
   invalid_number: 'رقم غير صالح. أدخله بالصيغة الدولية، مثلًا ‎+44 7700 900123‎.',
   unknown_country: 'المكالمات إلى هذا البلد غير مدعومة.',
+  out_of_tariff: 'هذا الرقم (رقم خاص أو ذو تعرفة إضافية أو شخصي أو وجهة خارج التعرفة) غير متاح مع HARX Nomad.',
 });
 
 /** Refus complet (fr, en, es, ar), `{prefix}` remplacé par l'indicatif de la ligne. */
@@ -175,6 +179,24 @@ export const PREMIUM_RATE_PREFIXES = Object.freeze([
   // Numéros internationaux à tarif premium et réseaux mobiles / satellites internationaux
   '+979', '+870', '+871', '+872', '+873', '+874', '+881', '+882', '+883', '+888', '+878', '+808',
 ]);
+
+/**
+ * NOMAD (décision du fondateur du 10/12/2026) : destinations dont la minute Twilio dépasse 0,06 $ (grille publique Twilio d'octobre 2026,
+ * appel depuis une ligne du même pays), bloquées pour le crédit d'appels à 0,11 : numéros spéciaux français (08 06 à 08 09, 08 1 à 08 9),
+ * numéros spéciaux, personnels et mobiles « autres » du Royaume-Uni, Alaska (+1 907) et Yukon (+1 867). Mentionné dans les CGV, article 8.
+ */
+export const NOMAD_OUT_OF_TARIFF_PREFIXES = Object.freeze([
+  '+33806', '+33807', '+33808', '+33809', '+3381', '+3382', '+3383', '+3384', '+3385', '+3386', '+3387', '+3388', '+3389',
+  '+44843', '+44844', '+44845', '+44870', '+44871', '+44872', '+44873', '+449', '+4470', '+4474179', '+4475890', '+4476433', '+4478933',
+  '+4474065', '+4474172', '+4474181', '+4474183', '+4474184', '+4474185', '+4474186', '+4474408', '+4474409', '+4474414', '+4474512',
+  '+4475206', '+4475377', '+4475593', '+4475595', '+4475718', '+4475899', '+4477000', '+4477003', '+4477007', '+4477008', '+447781',
+  '+4478221', '+4478297', '+4478298', '+4478299', '+4478360', '+4478361', '+4478369', '+4478722', '+4478727', '+4478744', '+4478939',
+  '+4479782', '+4479783',
+  '+1907', '+1867',
+]);
+
+/** Destination hors tarif NOMAD ? */
+export const isNomadOutOfTariff = (e164) => NOMAD_OUT_OF_TARIFF_PREFIXES.some((p) => String(e164 || '').startsWith(p));
 
 /** Numéro E.164 strict (« + », un indicatif ne commençant pas par 0, 8 à 15 chiffres), ou '' sinon. */
 export function toStrictE164(raw) {
