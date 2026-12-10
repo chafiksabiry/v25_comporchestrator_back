@@ -37,6 +37,11 @@ const minutesCompanySchema = new mongoose.Schema({
     type: [String],
     default: []
   },
+  /** NOMAD (10/12/2026) : minutes incluses du mois pour les appels REÇUS seulement (15, remises à 15 à chaque période, jamais reportées). */
+  includedInboundMinutes: {
+    type: Number,
+    default: 0
+  },
   /** B.1 : crédits réservés par les appels en cours (réservation atomique au démarrage, rendue à la fin / au débit). Disponible = minutes − réserve. */
   reservedCredits: {
     type: Number,
@@ -66,7 +71,7 @@ const minutesCompanySchema = new mongoose.Schema({
       at: { type: Date, required: true },
       minutes: { type: Number, required: true },
       planName: { type: String, default: '' },
-      kind: { type: String, enum: ['plan', 'recharge'], required: true },
+      kind: { type: String, enum: ['plan', 'plan_inbound', 'recharge'], required: true },
       grantKey: { type: String, default: '' },
     }],
     default: [],

@@ -26,15 +26,15 @@ const saved = { log: console.log, warn: console.warn, error: console.error };
 beforeEach(() => { console.log = () => {}; console.warn = () => {}; console.error = () => {}; });
 after(() => { Object.assign(console, saved); });
 
-// --- NOMAD : 120 minutes incluses -------------------------------------------------------------------------------------------
-test('NOMAD : 120 minutes incluses (au lieu de 30), quelle que soit la métadonnée Stripe ; NOMAD Traveler : 30 ; autres offres : métadonnée', () => {
+// --- NOMAD : 15 minutes reçues incluses -------------------------------------------------------------------------------------------
+test('NOMAD : 15 minutes incluses (appels reçus, 10/12/2026), quelle que soit la métadonnée Stripe ; NOMAD Traveler : 30 ; autres offres : métadonnée', () => {
   const lim = (meta) => stripeService.extractStripeProductLimits({ metadata: meta });
-  assert.equal(lim({ harx_product: 'callcenter', callcenter_tier: 'nomad_solo', 'COMMUNICATION MINUTES Included': '30', 'AI TOKEN': '20000' }).communicationMinutes, 120);
+  assert.equal(lim({ harx_product: 'callcenter', callcenter_tier: 'nomad_solo', 'COMMUNICATION MINUTES Included': '30', 'AI TOKEN': '20000' }).communicationMinutes, 15);
   assert.equal(lim({ harx_product: 'callcenter', callcenter_tier: 'nomad_solo', 'AI TOKEN': '20000' }).aiTokensIncluded, 20000, 'jetons IA inchangés');
-  assert.equal(lim(new Map([['callcenter_tier', 'nomad_solo']])).communicationMinutes, 120);
+  assert.equal(lim(new Map([['callcenter_tier', 'nomad_solo']])).communicationMinutes, 15);
   assert.equal(lim({ callcenter_tier: 'nomad_traveler' }).communicationMinutes, 30);
   assert.equal(lim({ callcenter_tier: 'full_scope', 'COMMUNICATION MINUTES Included': '500' }).communicationMinutes, 500);
-  assert.equal(O.NOMAD_INCLUDED_MINUTES, 120);
+  assert.equal(O.NOMAD_INCLUDED_MINUTES, 15);
 });
 
 // --- Recharges : 30 min = 5, même chiffre dans les trois devises --------------------------------------------------------------

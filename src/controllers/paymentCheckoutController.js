@@ -17,6 +17,7 @@ import {
   computeTokensPurchaseCents,
   getPlatformPricing,
 } from '../config/minutesPricing.js';
+import { CREDIT_PACKS_CENTS, CREDIT_STEP_CENTS, MAX_CREDIT_PURCHASE_CENTS, MINUTE_RATE_CENTS, creditPurchaseMinutes } from '../services/nomadCredit.js';
 
 // Le portefeuille (dépôt) reste en EUR : c'est le registre des commissions, pas un achat de produit.
 const WALLET_CURRENCY = 'EUR';
@@ -75,13 +76,15 @@ function sanitizePaymentReturnUrl(url, fallback) {
   return fallback;
 }
 
-async function computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency }) {
+async function computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency, creditCents }) {
   if (purpose === 'wallet_deposit') {
     const euros = Number(amountEuros);
     if (!Number.isFinite(euros) || euros <= 0) return null;
     return Math.round(euros * 100);
   }
   if (purpose === 'minutes_purchase') {
+    // Crédit d'appels NOMAD (10/12/2026) : le montant choisi (10, 25, 50 ou par tranche de 5) est le prix payé.
+    if (creditCents != null) return creditPurchaseMinutes(creditCents) == null ? null : Number(creditCents);
     return computeMinutesPurchaseCents(minutes, currency);
   }
   if (purpose === 'tokens_purchase') {
@@ -120,7 +123,7 @@ export const paymentCheckoutController = {
         /** Recharges de minutes : Stripe seulement (décision du 26/11 : pas de PayPal pour les minutes). */
         minutesProviders: ['stripe'],
         offers: {
-          nomad: { includedMinutes: NOMAD_INCLUDED_MINUTES, numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES },
+          nomad: { includedMinutes: NOMAD_INCLUDED_MINUTES, includedMinutesScope: 'inbound', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES },
           traveler: { priceCents: TRAVELER_PRICE_CENTS, prices: TRAVELER_PRICES, days: TRAVELER_DAYS, includedMinutes: TRAVELER_INCLUDED_MINUTES, numberCountries: TRAVELER_NUMBER_COUNTRIES, oneTime: true },
         },
         pricing: {
@@ -128,6 +131,8 @@ export const paymentCheckoutController = {
           // Prix dans la devise du client : 30 min = 5 (€, $, £) ou 8 (dollar canadien).
           minuteBlock: { minutes: MINUTE_BLOCK.minutes, priceCents: blockCentsFor(currency) },
           minutePacks: minutePacksFor(currency),
+          // Crédit d'appels NOMAD (10/12/2026) : 0,11 la minute (appel ou partie de SMS), recharges par montant, même chiffre dans les quatre devises.
+          callCredit: { minuteRateCents: MINUTE_RATE_CENTS, packsCents: CREDIT_PACKS_CENTS, stepCents: CREDIT_STEP_CENTS, maxCents: MAX_CREDIT_PURCHASE_CENTS },
           minutesCustomRateCents: blockCentsFor(currency) / MINUTE_BLOCK.minutes,
           minutesCustomRateEuros: blockCentsFor(currency) / MINUTE_BLOCK.minutes / 100,
           tokenPacks: pricing.tokenPacks,
@@ -147,7 +152,7 @@ export const paymentCheckoutController = {
 
   async initCheckout(req, res) {
     try {
-      const { companyId, purpose, provider, amountEuros, minutes, tokens, sms, returnUrl, apiBaseUrl, phoneNumberId } = req.body;
+      const { companyId, purpose, provider, amountEuros, minutes, tokens, sms, returnUrl, apiBaseUrl, phoneNumberId, creditCents } = req.body;
       // Ligne de l'achat (29/11/2026) : celle envoyée par le portail ; pack de SMS sans ligne précisée : la ligne SMS de la société.
       let purchaseLineId = phoneNumberId ? String(phoneNumberId) : undefined;
 
@@ -175,18 +180,23 @@ export const paymentCheckoutController = {
         const line = await smsLineOf(companyId);
         if (!purchaseLineId && line?._id) purchaseLineId = String(line._id);
         if (!line || !(await lineHasSms(line))) return res.status(409).json({ error: 'sms_not_available', code: 'SMS_NOT_AVAILABLE', message: 'Les SMS ne sont pas disponibles sur ce numéro. Vos appels, le journal et le répondeur fonctionnent comme d’habitude.' });
+        // NOMAD (10/12/2026) : SMS décomptés du crédit d'appels : plus de pack de SMS (rechargez le crédit).
+        const { isNomadCreditCompany } = await import('../services/nomadCredit.js');
+        if (await isNomadCreditCompany(companyId)) return res.status(409).json({ error: 'sms_in_call_credit', code: 'SMS_IN_CALL_CREDIT', message: 'Vos SMS sont décomptés de votre crédit d’appels : rechargez votre crédit.' });
       }
 
       const currency = purpose === 'wallet_deposit' ? WALLET_CURRENCY : await offerPurchaseCurrency(req, companyId, { phoneNumberId: purchaseLineId });
-      const amountCents = await computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency });
+      const credit = purpose === 'minutes_purchase' && creditCents != null;
+      const amountCents = await computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency, creditCents: credit ? creditCents : undefined });
       if (amountCents == null || amountCents <= 0) {
         // Minutes : par tranche de 30 min seulement (30, 60, 90…).
+        if (credit) return res.status(400).json({ error: 'Invalid credit amount', code: 'CREDIT_STEP_REQUIRED', stepCents: CREDIT_STEP_CENTS, maxCents: MAX_CREDIT_PURCHASE_CENTS });
         return res.status(400).json({ error: 'Invalid amount, minutes or tokens quantity', ...(purpose === 'minutes_purchase' || purpose === 'bundle_purchase' ? { code: 'MINUTES_BLOCK_REQUIRED', blockMinutes: MINUTE_BLOCK.minutes } : {}), ...(purpose === 'sms_purchase' ? { code: 'SMS_BLOCK_REQUIRED', blockSms: SMS_BLOCK.sms } : {}) });
       }
 
       const quantity =
         purpose === 'minutes_purchase'
-          ? Number(minutes)
+          ? (credit ? creditPurchaseMinutes(creditCents) : Number(minutes))
           : purpose === 'tokens_purchase'
             ? Number(tokens)
             : purpose === 'sms_purchase'
@@ -205,6 +215,7 @@ export const paymentCheckoutController = {
             ? quantity
             : undefined,
         ...(bundle ? { meta: { minutes: bundle.minutes, tokens: bundle.tokens } } : {}),
+        ...(credit ? { meta: { creditCents: Number(creditCents) } } : {}),
         status: 'pending'
       });
 
@@ -234,7 +245,9 @@ export const paymentCheckoutController = {
                 ? `HARX — ${quantity.toLocaleString('fr-FR')} tokens AI`
                 : purpose === 'sms_purchase'
                   ? `HARX — ${quantity} SMS`
-                  : `HARX — ${quantity} minutes d'appel`;
+                  : credit
+                    ? `HARX Nomad — Crédit d’appels ${formatAmountLabel(amountCents, currency)}`
+                    : `HARX — ${quantity} minutes d'appel`;
 
         const paypalOrder = await paypalService.createOrder({
           amountCents,
@@ -288,7 +301,9 @@ export const paymentCheckoutController = {
                 ? `HARX — ${quantity.toLocaleString('fr-FR')} tokens AI`
                 : purpose === 'sms_purchase'
                   ? `HARX — ${quantity} SMS`
-                  : `HARX — ${quantity} minutes d'appel`;
+                  : credit
+                    ? `HARX Nomad — Crédit d’appels ${formatAmountLabel(amountCents, currency)}`
+                    : `HARX — ${quantity} minutes d'appel`;
 
         try {
           const session = await stripeService.createOneShotCheckoutSession({

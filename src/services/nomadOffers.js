@@ -5,7 +5,8 @@ import { callingInfoOf, isPremiumRate, toStrictE164 } from './outboundDestinatio
 
 /**
  * Offres NOMAD (décisions du fondateur du 26/11/2026, maquette validée PR portail #654). Règles de gestion en un seul endroit :
- *  - NOMAD (abonnement mensuel, prix Stripe inchangé) : 120 minutes incluses par mois (au lieu de 30), 20 000 jetons IA inchangés.
+ *  - NOMAD (abonnement mensuel) : 15 minutes incluses par mois pour les appels REÇUS seulement (10/12/2026, au lieu de 120 pour tous
+ *    les appels), 20 000 jetons IA inchangés ; crédit d'appels à 0,11 la minute : voir nomadCredit.js.
  *  - NOMAD Traveler : 9,99 (même chiffre en €, $, £), paiement UNIQUE, 30 minutes incluses, 21 jours depuis l'activation puis
  *    résiliation automatique (ligne arrêtée, numéro rendu au fournisseur, minutes restantes perdues). Numéro des États-Unis, du Canada
  *    (numéros locaux), du Royaume-Uni (numéros fixes de Londres +44 20 ; mobiles +447 seulement si le dossier « mobile » est

@@ -2732,13 +2732,14 @@ class PhoneNumberController {
   async inboundMinutes(companyId, { timeoutMs = 2000 } = {}) {
     if (!this.dbReady()) return null;
     const TIMEOUT = Symbol('timeout');
-    const read = () => raceTimeout(Promise.resolve().then(() => MinutesCompany.findOne({ companyId }).select('minutes').lean()), timeoutMs, TIMEOUT);
+    const read = () => raceTimeout(Promise.resolve().then(() => MinutesCompany.findOne({ companyId }).select('minutes includedInboundMinutes').lean()), timeoutMs, TIMEOUT);
     let wallet = await read();
     if (wallet === TIMEOUT) {
       console.warn('[minutes] solde illisible (délai ou erreur) pour un appel entrant : aucun contrôle');
       return null;
     }
-    const balanceOf = (w) => (Number.isFinite(Number(w?.minutes)) ? Number(w.minutes) : 0);
+    // NOMAD (10/12/2026) : un appel reçu est aussi couvert par les minutes reçues incluses du mois.
+    const balanceOf = (w) => (Number.isFinite(Number(w?.minutes)) ? Number(w.minutes) : 0) + Math.max(0, Number(w?.includedInboundMinutes) || 0);
     if (maxSecondsForBalance(balanceOf(wallet)) === 0) {
       await raceTimeout(Promise.resolve().then(() => this.grantPlanMinutes(String(companyId))), timeoutMs, null);
       const again = await read();
