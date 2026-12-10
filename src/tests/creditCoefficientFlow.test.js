@@ -216,10 +216,10 @@ test('webhook : même décompte pour les offres CLOUD (NOMAD : voir les minutes 
   }
 });
 
-test('NOMAD : 15 minutes incluses pour les appels REÇUS seulement (10/12/2026) ; NOMAD Traveler : 30 minutes au crédit', async () => {
+test('NOMAD : 15 minutes incluses pour les appels REÇUS seulement (10/12/2026) ; NOMAD Traveler : 10 minutes au crédit (10/12/2026)', async () => {
   meta = { harx_product: 'callcenter', callcenter_tier: 'nomad_traveler', 'COMMUNICATION MINUTES Included': '30' };
   N = wallet(0);
-  assert.equal(timeLimit(await webhook(FR)), 30 * 60, 'nomad_traveler');
+  assert.equal(timeLimit(await webhook(FR)), 10 * 60, 'nomad_traveler');
   meta = { harx_product: 'callcenter', callcenter_tier: 'nomad_solo', 'COMMUNICATION MINUTES Included': '30' };
   N = wallet(0);
   assert.doesNotMatch(await webhook(FR), /<Dial/, 'NOMAD : crédit d\'appels à 0, l\'appel passé est refusé');

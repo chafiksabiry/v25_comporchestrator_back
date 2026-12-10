@@ -17,7 +17,7 @@ import {
   computeTokensPurchaseCents,
   getPlatformPricing,
 } from '../config/minutesPricing.js';
-import { CREDIT_PACKS_CENTS, CREDIT_STEP_CENTS, MAX_CREDIT_PURCHASE_CENTS, MINUTE_RATE_CENTS, creditPurchaseMinutes } from '../services/nomadCredit.js';
+import { CREDIT_PACKS_CENTS, CREDIT_STEP_CENTS, MAX_CREDIT_PURCHASE_CENTS, MINUTE_RATE_CENTS, TRAVELER_MINUTE_RATE_CENTS, creditPurchaseMinutes, creditRateOfCompany } from '../services/nomadCredit.js';
 
 // Le portefeuille (dépôt) reste en EUR : c'est le registre des commissions, pas un achat de produit.
 const WALLET_CURRENCY = 'EUR';
@@ -132,7 +132,7 @@ export const paymentCheckoutController = {
           minuteBlock: { minutes: MINUTE_BLOCK.minutes, priceCents: blockCentsFor(currency) },
           minutePacks: minutePacksFor(currency),
           // Crédit d'appels NOMAD (10/12/2026) : 0,11 la minute (appel ou partie de SMS), recharges par montant, même chiffre dans les quatre devises.
-          callCredit: { minuteRateCents: MINUTE_RATE_CENTS, packsCents: CREDIT_PACKS_CENTS, stepCents: CREDIT_STEP_CENTS, maxCents: MAX_CREDIT_PURCHASE_CENTS },
+          callCredit: { minuteRateCents: MINUTE_RATE_CENTS, travelerMinuteRateCents: TRAVELER_MINUTE_RATE_CENTS, packsCents: CREDIT_PACKS_CENTS, stepCents: CREDIT_STEP_CENTS, maxCents: MAX_CREDIT_PURCHASE_CENTS },
           minutesCustomRateCents: blockCentsFor(currency) / MINUTE_BLOCK.minutes,
           minutesCustomRateEuros: blockCentsFor(currency) / MINUTE_BLOCK.minutes / 100,
           tokenPacks: pricing.tokenPacks,
@@ -187,6 +187,8 @@ export const paymentCheckoutController = {
 
       const currency = purpose === 'wallet_deposit' ? WALLET_CURRENCY : await offerPurchaseCurrency(req, companyId, { phoneNumberId: purchaseLineId });
       const credit = purpose === 'minutes_purchase' && creditCents != null;
+      // Prix de la minute du crédit : 0,11 (NOMAD) ou 0,19 (NOMAD Traveler, 10/12/2026).
+      const creditRate = credit ? await creditRateOfCompany(companyId) : MINUTE_RATE_CENTS;
       const amountCents = await computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency, creditCents: credit ? creditCents : undefined });
       if (amountCents == null || amountCents <= 0) {
         // Minutes : par tranche de 30 min seulement (30, 60, 90…).
@@ -196,7 +198,7 @@ export const paymentCheckoutController = {
 
       const quantity =
         purpose === 'minutes_purchase'
-          ? (credit ? creditPurchaseMinutes(creditCents) : Number(minutes))
+          ? (credit ? creditPurchaseMinutes(creditCents, creditRate) : Number(minutes))
           : purpose === 'tokens_purchase'
             ? Number(tokens)
             : purpose === 'sms_purchase'
@@ -215,7 +217,7 @@ export const paymentCheckoutController = {
             ? quantity
             : undefined,
         ...(bundle ? { meta: { minutes: bundle.minutes, tokens: bundle.tokens } } : {}),
-        ...(credit ? { meta: { creditCents: Number(creditCents) } } : {}),
+        ...(credit ? { meta: { creditCents: Number(creditCents), minuteRateCents: creditRate } } : {}),
         status: 'pending'
       });
 

@@ -32,7 +32,7 @@ test('NOMAD : 15 minutes incluses (appels reçus, 10/12/2026), quelle que soit l
   assert.equal(lim({ harx_product: 'callcenter', callcenter_tier: 'nomad_solo', 'COMMUNICATION MINUTES Included': '30', 'AI TOKEN': '20000' }).communicationMinutes, 15);
   assert.equal(lim({ harx_product: 'callcenter', callcenter_tier: 'nomad_solo', 'AI TOKEN': '20000' }).aiTokensIncluded, 20000, 'jetons IA inchangés');
   assert.equal(lim(new Map([['callcenter_tier', 'nomad_solo']])).communicationMinutes, 15);
-  assert.equal(lim({ callcenter_tier: 'nomad_traveler' }).communicationMinutes, 30);
+  assert.equal(lim({ callcenter_tier: 'nomad_traveler' }).communicationMinutes, 10);
   assert.equal(lim({ callcenter_tier: 'full_scope', 'COMMUNICATION MINUTES Included': '500' }).communicationMinutes, 500);
   assert.equal(O.NOMAD_INCLUDED_MINUTES, 15);
 });
@@ -128,9 +128,9 @@ test('Traveler : numéros des États-Unis, du Canada (locaux), du Royaume-Uni (f
     assert.equal(O.travelerNumberCountry(bad), null, bad);
   }
   assert.deepEqual([...O.TRAVELER_NUMBER_COUNTRIES], ['US', 'CA', 'GB', 'FR']);
-  assert.equal(O.TRAVELER_PRICE_CENTS, 999); assert.equal(O.TRAVELER_DAYS, 21); assert.equal(O.TRAVELER_INCLUDED_MINUTES, 30);
-  assert.deepEqual(O.travelerPriceFor('GB'), { cents: 999, currency: 'GBP' }, 'Traveler UK : 9,99 £ inchangé');
-  assert.deepEqual(O.travelerPriceFor(O.travelerNumberCountry('+442079460958')), { cents: 999, currency: 'GBP' });
+  assert.equal(O.TRAVELER_PRICE_CENTS, 599); assert.equal(O.TRAVELER_DAYS, 28); assert.equal(O.TRAVELER_INCLUDED_MINUTES, 10);
+  assert.deepEqual(O.travelerPriceFor('GB'), { cents: 599, currency: 'GBP' }, 'Traveler UK : 5,99 £ (10/12/2026)');
+  assert.deepEqual(O.travelerPriceFor(O.travelerNumberCountry('+442079460958')), { cents: 599, currency: 'GBP' });
 }));
 
 test('Traveler : dossier « mobile » configuré -> les mobiles +447 redeviennent proposables (jamais +4470), Londres reste proposé', () => withGbMobile('BUgbmobile0000000000000000000000002', () => {
@@ -311,13 +311,13 @@ function expiryWorld({ endAt, lines, minutes = 17, tokens = 12345, failRelease =
   return w;
 }
 
-test('Traveler : activation pour 21 jours ; au 20e jour rien ; au 21e : ligne arrêtée, numéro rendu au fournisseur, minutes perdues ; idempotent', async () => {
+test('Traveler : activation pour 28 jours ; au 27e jour rien ; au 28e : ligne arrêtée, numéro rendu au fournisseur, minutes perdues ; idempotent', async () => {
   const start = Date.parse('2026-11-26T10:00:00Z');
   const end = start + O.TRAVELER_DURATION_MS;
-  assert.equal(end - start, 21 * 24 * 60 * 60 * 1000);
+  assert.equal(end - start, 28 * 24 * 60 * 60 * 1000);
   const w = expiryWorld({ endAt: end, lines: [{ _id: 'L1', phoneNumber: '+447700900123', companyId: 'C1' }] });
-  let r = await T.expireTravelers({ now: start + 20 * 24 * 3600 * 1000, dryRun: false, deps: w.deps });
-  assert.deepEqual([r.ended, r.released, w.sub.status], [0, 0, 'active'], '20e jour : toujours actif');
+  let r = await T.expireTravelers({ now: start + 27 * 24 * 3600 * 1000, dryRun: false, deps: w.deps });
+  assert.deepEqual([r.ended, r.released, w.sub.status], [0, 0, 'active'], '27e jour : toujours actif');
   r = await T.expireTravelers({ now: end, dryRun: false, deps: w.deps });
   assert.deepEqual([r.ended, r.released, r.forfeited], [1, 1, 17]);
   assert.equal(w.sub.status, 'canceled'); assert.deepEqual(w.released, ['+447700900123']); assert.equal(w.minutes, 0); assert.equal(w.lines.length, 0);
@@ -409,14 +409,14 @@ test('Traveler, garde du paiement : ressortissant exempté, passeport seul (aucu
 
 test('Traveler, prix par pays du numéro (27/11/2026, Canada en $ CA le 04/12/2026) : Canada 14,99 $ CA ; US 9,99 $ ; UK 9,99 £ ; FR 9,99 € ; autre montant refusé', async () => {
   const O = await import('../services/nomadOffers.js');
-  assert.deepEqual(O.travelerPriceFor('CA'), { cents: 1499, currency: 'CAD' });
-  assert.deepEqual(O.travelerPriceFor('US'), { cents: 999, currency: 'USD' });
-  assert.deepEqual(O.travelerPriceFor('UK'), { cents: 999, currency: 'GBP' });
-  assert.deepEqual(O.travelerPriceFor('FR'), { cents: 999, currency: 'EUR' });
+  assert.deepEqual(O.travelerPriceFor('CA'), { cents: 799, currency: 'CAD' });
+  assert.deepEqual(O.travelerPriceFor('US'), { cents: 599, currency: 'USD' });
+  assert.deepEqual(O.travelerPriceFor('UK'), { cents: 599, currency: 'GBP' });
+  assert.deepEqual(O.travelerPriceFor('FR'), { cents: 599, currency: 'EUR' });
   assert.equal(O.travelerPriceFor('DE'), null);
   const pay = (amount, currency, phoneNumber) => ({ _id: 'p1', companyId: 'c1', amount, currency, meta: { userId: 'u1', chosenNumber: { phoneNumber } } });
-  await assert.rejects(T.fulfillTravelerPurchase(pay(999, 'USD', '+14314507791'), { ensurePlan: async () => ({ _id: 'x' }) }), /TRAVELER_AMOUNT_MISMATCH/, 'Canada payé 9,99');
-  await assert.rejects(T.fulfillTravelerPurchase(pay(1499, 'EUR', '+14314507791'), { ensurePlan: async () => ({ _id: 'x' }) }), /TRAVELER_AMOUNT_MISMATCH/, 'mauvaise devise');
+  await assert.rejects(T.fulfillTravelerPurchase(pay(599, 'USD', '+14314507791'), { ensurePlan: async () => ({ _id: 'x' }) }), /TRAVELER_AMOUNT_MISMATCH/, 'Canada payé 5,99 $ US');
+  await assert.rejects(T.fulfillTravelerPurchase(pay(799, 'EUR', '+14314507791'), { ensurePlan: async () => ({ _id: 'x' }) }), /TRAVELER_AMOUNT_MISMATCH/, 'mauvaise devise');
   await assert.rejects(T.fulfillTravelerPurchase(pay(1499, 'USD', '+14314507791'), { ensurePlan: async () => ({ _id: 'x' }) }), /TRAVELER_AMOUNT_MISMATCH/, 'Canada payé 14,99 $ US (ancienne règle)');
 });
 

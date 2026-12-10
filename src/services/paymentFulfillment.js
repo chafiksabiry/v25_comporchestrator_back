@@ -71,7 +71,7 @@ export async function fulfillMinutesPurchase(payment) {
     kind: 'minutes',
     ...(payment.meta?.creditCents
       // Crédit d'appels NOMAD (10/12/2026) : montants en argent (0,11 la minute), jamais de minutes affichées.
-      ? { title: 'Crédit d’appels ajouté', message: `${formatAmountLabel(Number(payment.meta.creditCents), payment.currency)} ajoutés à votre crédit d’appels. Total : ${formatAmountLabel(creditCentsOf(wallet.minutes), payment.currency)}.` }
+      ? { title: 'Crédit d’appels ajouté', message: `${formatAmountLabel(Number(payment.meta.creditCents), payment.currency)} ajoutés à votre crédit d’appels. Total : ${formatAmountLabel(creditCentsOf(wallet.minutes, Number(payment.meta.minuteRateCents) || undefined), payment.currency)}.` }
       : { title: 'Minutes ajoutées', message: `${minutes.toLocaleString('fr-FR')} minutes d'appel ont été ajoutées. Total : ${wallet.minutes.toLocaleString('fr-FR')} min.` }),
     actionPath: '/dashboard/minutes',
   });
