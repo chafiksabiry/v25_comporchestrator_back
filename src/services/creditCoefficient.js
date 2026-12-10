@@ -1,6 +1,20 @@
 import { classifyZone } from './callZone.js';
 import { countryPrefixOf, toStrictE164 } from './outboundDestinations.js';
 import { internationalInsufficientText } from './browserOutbound.js';
+import { nomadFactorFor, nomadRate } from './nomadInternational.js';
+
+/**
+ * NOMAD (crédit d'appels, 10/12/2026) : un appel SORTANT vers un autre pays débite, par minute entamée, prix de la grille / 0,11 minutes du
+ * crédit (nomadInternational.js). Entrant ou même pays : 1. Prioritaire sur le coefficient du forfait (toujours 1 depuis le 26/11/2026).
+ */
+const defaultIsCredit = async (companyId) => (await import('./nomadCredit.js')).isNomadCreditCompany(companyId);
+export function nomadCallDetail(call, home) {
+  if (!isExplicitOutbound(call)) return { factor: 1, zone: 'domestic' };
+  const to = toStrictE164(call?.to);
+  if (!to) return { factor: 1, zone: null };
+  const r = nomadRate(toStrictE164(call?.from) || home, to);
+  return { factor: r.international && r.cents !== null ? nomadFactorFor(r.cents) : 1, zone: r.international ? 'international' : 'domestic' };
+}
 
 /**
  * DÉCOMPTE 1:1 (décision du fondateur du 26/11/2026) : 1 minute d'appel entamée = 1 minute du solde, appels passés ET reçus. Les appels
@@ -165,7 +179,22 @@ export async function recordCallDecision({ sid, companyId, factor, zone = '', li
  * reclassement. Coefficient 1 (cas par défaut) : facteur 1 sans lire ni lignes ni traces. Forfait ou lignes illisibles : facteur 1, comme
  * avant (jamais de report ni d'interruption : le débit normal n'est jamais sauté).
  */
-export async function planCreditCharging({ companyId, calls = [], loadLimits = defaultLoadLimits, country = companyHomeOf, lines = companyLinesOf, decisions = loadCallDecisions }) {
+export async function planCreditCharging({ companyId, calls = [], loadLimits = defaultLoadLimits, country = companyHomeOf, lines = companyLinesOf, decisions = loadCallDecisions, isCredit = defaultIsCredit }) {
+  try {
+    if (await isCredit(companyId)) {
+      const [home, recorded] = await Promise.all([country(companyId), decisions(calls.map((c) => c?.sid || c?._id))]);
+      return {
+        factorOf: (call) => {
+          const traced = recorded.get(String(call?.sid || call?._id || ''));
+          return traced !== undefined ? traced.factor : nomadCallDetail(call, home).factor;
+        },
+        coefficient: 1,
+      };
+    }
+  } catch (error) {
+    console.warn('[credits] crédit NOMAD illisible, 1 minute par minute :', error?.message || error);
+    return { factorOf: () => 1, coefficient: 1 };
+  }
   let limits = null;
   try {
     limits = await loadLimits(companyId);
@@ -205,7 +234,17 @@ export async function creditFactorForCall({ companyId, call, loadLimits = defaul
  * déjà chargé (peut être null). `lineNumber` : ligne RÉELLEMENT utilisée (sinon première ligne de l'entreprise). Ne bloque jamais sur une
  * lecture impossible : facteur 1 (le débit relira la trace ou reclassera).
  */
-export async function outboundCreditDecision({ companyId, limits, to, lineNumber = '', country = companyHomeOf, lines = companyLinesOf }) {
+export async function outboundCreditDecision({ companyId, limits, to, lineNumber = '', country = companyHomeOf, lines = companyLinesOf, isCredit = defaultIsCredit }) {
+  try {
+    if (await isCredit(companyId)) {
+      const line = toStrictE164(lineNumber);
+      const d = nomadCallDetail({ direction: 'outbound', to, from: line }, line || (await country(companyId)));
+      // coefficient > 1 : la décision est tracée (le débit la relit) ; 1 : rien à tracer.
+      return { factor: d.factor, zone: d.zone || '', line: line || '', coefficient: d.factor };
+    }
+  } catch (error) {
+    console.warn('[credits] crédit NOMAD illisible, 1 minute par minute :', error?.message || error);
+  }
   const { coefficient } = coefficientOf(limits);
   if (!(coefficient > 1)) return { factor: 1, zone: '', line: toStrictE164(lineNumber) || '', coefficient };
   try {
@@ -256,9 +295,20 @@ export function buildCreditsOverview({ minutes, planMinutesIncluded = 0, coeffic
  * (trace du webhook d'abord, sinon reclassement). Coefficient 1 (cas par défaut) : objet vide (quantité historique, aucune lecture en plus). Forfait ou
  * lignes illisibles : objet vide (le journal montre la quantité historique, comme le débit l'a appliquée à défaut de mieux).
  */
-export async function debitsForCalls({ companyId, calls = [], loadLimits = defaultLoadLimits, country = companyHomeOf, lines = companyLinesOf, decisions = loadCallDecisions }) {
+export async function debitsForCalls({ companyId, calls = [], loadLimits = defaultLoadLimits, country = companyHomeOf, lines = companyLinesOf, decisions = loadCallDecisions, isCredit = defaultIsCredit }) {
   const out = {};
   try {
+    if (await isCredit(companyId)) {
+      const [home, recorded] = await Promise.all([country(companyId), decisions(calls.map((c) => c?.sid || c?._id))]);
+      for (const call of calls) {
+        const key = String(call?.sid || call?._id || '');
+        if (!key) continue;
+        const traced = recorded.get(key);
+        const d = traced !== undefined ? { factor: traced.factor, zone: traced.zone } : nomadCallDetail(call, home);
+        if (d.zone === 'international') out[key] = { coefficient: d.factor, zone: d.zone };
+      }
+      return out;
+    }
     const { coefficient } = coefficientOf(await loadLimits(companyId));
     if (!(coefficient > 1)) return out;
     const [home, companyLines, recorded] = await Promise.all([country(companyId), lines(companyId), decisions(calls.map((c) => c?.sid || c?._id))]);
