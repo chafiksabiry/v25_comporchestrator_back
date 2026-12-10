@@ -26,7 +26,7 @@ export const isNomadTier = (tier) => NOMAD_TIERS.includes(tier);
  * Minutes incluses imposées par palier (décisions du fondateur du 26/11/2026) : NOMAD 120 par mois (au lieu de 30), NOMAD Traveler 30.
  * Règle de gestion : prioritaire sur la métadonnée Stripe « COMMUNICATION MINUTES Included » (voir stripeService.extractStripeProductLimits).
  */
-export const INCLUDED_MINUTES_BY_TIER = Object.freeze({ nomad_solo: 15, nomad_traveler: 30 });
+export const INCLUDED_MINUTES_BY_TIER = Object.freeze({ nomad_solo: 15, nomad_traveler: 10 });
 
 /** Palier canonique ou null (valeur absente ou inconnue). Insensible à la casse, aux espaces, aux tirets et espaces internes. */
 export function normalizeCallcenterTier(value) {

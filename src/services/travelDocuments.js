@@ -15,6 +15,7 @@ import { validateAgainst } from './identity/schemas.js';
 import { OBSERVATION_CODES } from './identity/decision.js';
 import { compareReadToRead } from './identity/names.js';
 import { EU_COUNTRY_CODES } from './euCountries.js';
+import { TRAVELER_DAYS } from './nomadOffers.js';
 
 const str = { anyOf: [{ type: 'string' }, { type: 'null' }] };
 const date = { anyOf: [{ type: 'string', format: 'date' }, { type: 'null' }] };
@@ -101,7 +102,8 @@ export async function extractTravelDocument(kind, files, { cfg, client = null, c
   return { ok: true, data };
 }
 
-export const TRAVELER_MAX_TRIP_DAYS = 21;
+/** Voyage couvert : la durée de NOMAD Traveler (28 jours depuis le 10/12/2026). */
+export const TRAVELER_MAX_TRIP_DAYS = TRAVELER_DAYS;
 const DAY = 24 * 60 * 60 * 1000;
 const day = (v) => { const t = Date.parse(String(v ?? '')); return Number.isFinite(t) ? t : null; };
 const isoDay = (t) => new Date(t).toISOString().slice(0, 10);

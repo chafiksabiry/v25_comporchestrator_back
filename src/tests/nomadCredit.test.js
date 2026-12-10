@@ -110,3 +110,17 @@ test('SMS NOMAD reçu : 1 minute du crédit par partie, borné par le solde ; le
   assert.equal(saved.length, 2, 'crédit à 0 : le SMS est quand même reçu');
   assert.equal(saved[1].charged, 0);
 });
+
+test('NOMAD Traveler (10/12/2026) : crédit à 0,19 la minute ; société Traveler au crédit d\'appels', async () => {
+  const C = await import('../services/nomadCredit.js');
+  assert.equal(C.minuteRateForTier('nomad_traveler'), 19);
+  assert.equal(C.minuteRateForTier('nomad_solo'), 11);
+  assert.equal(C.creditPurchaseMinutes(1000, 19), 52.6316);
+  assert.equal(C.creditCentsOf(C.creditPurchaseMinutes(1000, 19), 19), 1000);
+  const subs = (tier) => ({ findSubscriptions: async () => [{ planId: { metadata: { callcenter_tier: tier } } }] });
+  assert.equal(await C.creditTierOfCompany('c1', subs('nomad_traveler')), 'nomad_traveler');
+  assert.equal(await C.isNomadCreditCompany('c1', subs('nomad_traveler')), true);
+  assert.equal(await C.creditRateOfCompany('c1', subs('nomad_traveler')), 19);
+  assert.equal(await C.creditRateOfCompany('c1', subs('nomad_solo')), 11);
+  assert.equal(await C.isNomadCreditCompany('c1', subs('accueil')), false);
+});
