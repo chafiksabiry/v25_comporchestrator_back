@@ -238,7 +238,7 @@ export async function smsStatus(companyId, deps = {}) {
   const line = await smsLineOf(companyId, deps);
   if (!line) return { available: false, line: null, balance: 0, purchasedSms: 0, unread: 0, countryPrefix: null, countryIso: null };
   const sms = await lineHasSms(line, deps);
-  const { sms: balance, purchasedSms } = await smsBalance(companyId, deps);
+  const { sms: balance, purchasedSms, credit = false } = await smsBalance(companyId, deps);
   const { SmsMessage } = await models(deps);
   const unread = sms ? await SmsMessage.countDocuments({ companyId: oid(companyId), lineNumber: line.phoneNumber, direction: 'inbound', readAt: null }) : 0;
   return {
@@ -246,6 +246,8 @@ export async function smsStatus(companyId, deps = {}) {
     line: { id: String(line._id), phoneNumber: line.phoneNumber, sms },
     balance,
     purchasedSms,
+    /** NOMAD (10/12/2026) : SMS décomptés du crédit d'appels (1 minute par partie) ; `balance` = minutes entières du crédit. */
+    credit,
     unread,
     countryPrefix: countryPrefixOf(toStrictE164(line.phoneNumber)) || null,
     // SMS même pays uniquement (29/11/2026) : pays exact de la ligne (US ≠ CA), pour griser « Envoyer » vers un autre pays.

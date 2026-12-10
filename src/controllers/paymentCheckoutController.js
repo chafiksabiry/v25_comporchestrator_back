@@ -180,6 +180,9 @@ export const paymentCheckoutController = {
         const line = await smsLineOf(companyId);
         if (!purchaseLineId && line?._id) purchaseLineId = String(line._id);
         if (!line || !(await lineHasSms(line))) return res.status(409).json({ error: 'sms_not_available', code: 'SMS_NOT_AVAILABLE', message: 'Les SMS ne sont pas disponibles sur ce numéro. Vos appels, le journal et le répondeur fonctionnent comme d’habitude.' });
+        // NOMAD (10/12/2026) : SMS décomptés du crédit d'appels : plus de pack de SMS (rechargez le crédit).
+        const { isNomadCreditCompany } = await import('../services/nomadCredit.js');
+        if (await isNomadCreditCompany(companyId)) return res.status(409).json({ error: 'sms_in_call_credit', code: 'SMS_IN_CALL_CREDIT', message: 'Vos SMS sont décomptés de votre crédit d’appels : rechargez votre crédit.' });
       }
 
       const currency = purpose === 'wallet_deposit' ? WALLET_CURRENCY : await offerPurchaseCurrency(req, companyId, { phoneNumberId: purchaseLineId });
