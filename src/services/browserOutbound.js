@@ -103,6 +103,7 @@ export const SPOKEN_REFUSALS = Object.freeze({
     no_line: 'No line is available to place the call.',
     insufficient_minutes: 'Insufficient minutes balance.',
     insufficient_minutes_international: 'Insufficient balance for an international call: 1 minute = {credits} credits.',
+    insufficient_call_credit_destination: 'Your call credit is too low for this destination. Please top up your credit.',
     error: 'An error occurred.',
     secretary_outbound_disabled: 'The account owner has turned off outbound calls for secretaries.',
     invalid_number: 'Invalid number. Enter it in international format.',
@@ -110,6 +111,7 @@ export const SPOKEN_REFUSALS = Object.freeze({
     unknown_country: 'Calls to this country are not supported.',
     country_not_enabled: 'Calls to this country are not enabled for your company.',
     not_line_country: 'From your line, you can only call numbers in its country.',
+    out_of_tariff: 'This number is not available with HARX Nomad.',
     line_not_assigned: 'No line is assigned to you. Ask the account owner to assign you one.',
     line_busy: 'All lines are busy. Please try again in a moment.',
   },
@@ -120,6 +122,7 @@ export const SPOKEN_REFUSALS = Object.freeze({
     no_line: 'Aucune ligne disponible pour appeler.',
     insufficient_minutes: 'Solde de minutes insuffisant.',
     insufficient_minutes_international: 'Solde insuffisant pour un appel international : 1 minute = {credits} crédits.',
+    insufficient_call_credit_destination: 'Votre crédit d’appels est insuffisant pour cette destination. Rechargez votre crédit.',
     error: 'Une erreur est survenue.',
     secretary_outbound_disabled: SECRETARY_OUTBOUND_BLOCKED,
     invalid_number: 'Numéro invalide. Saisissez-le au format international.',
@@ -127,6 +130,7 @@ export const SPOKEN_REFUSALS = Object.freeze({
     unknown_country: 'Les appels vers ce pays ne sont pas pris en charge.',
     country_not_enabled: 'Les appels vers ce pays ne sont pas activés pour votre entreprise.',
     not_line_country: 'Depuis votre ligne, vous pouvez appeler uniquement les numéros de son pays.',
+    out_of_tariff: 'Ce numéro n’est pas disponible avec HARX Nomad.',
   },
   es: {
     not_authorized: 'Llamada no autorizada.',
@@ -135,6 +139,7 @@ export const SPOKEN_REFUSALS = Object.freeze({
     no_line: 'No hay ninguna línea disponible para llamar.',
     insufficient_minutes: 'Saldo de minutos insuficiente.',
     insufficient_minutes_international: 'Saldo insuficiente para una llamada internacional: 1 minuto = {credits} créditos.',
+    insufficient_call_credit_destination: 'Su crédito de llamadas es insuficiente para este destino. Recargue su crédito.',
     error: 'Se ha producido un error.',
     secretary_outbound_disabled: 'El titular de la cuenta ha desactivado las llamadas salientes para las secretarias.',
     invalid_number: 'Número no válido. Introdúzcalo en formato internacional.',
@@ -142,12 +147,18 @@ export const SPOKEN_REFUSALS = Object.freeze({
     unknown_country: 'No se admiten llamadas a este país.',
     country_not_enabled: 'Las llamadas a este país no están activadas para su empresa.',
     not_line_country: 'Desde su línea solo puede llamar a números de su país.',
+    out_of_tariff: 'Este número no está disponible con HARX Nomad.',
   },
 });
 const SPOKEN_VOICES = Object.freeze({ en: ['en-US', 'Polly.Joanna'], fr: ['fr-FR', 'Polly.Lea'], es: ['es-ES', 'Polly.Lucia'] });
 
 /** Texte unique (par langue) du refus « solde insuffisant pour un appel international : 1 minute = N crédits », pour TOUS les canaux. */
-export const internationalInsufficientText = (lang, credits) => (SPOKEN_REFUSALS[lang] || SPOKEN_REFUSALS.en).insufficient_minutes_international.replace('{credits}', String(credits ?? ''));
+export const internationalInsufficientText = (lang, credits) => {
+  const t = SPOKEN_REFUSALS[lang] || SPOKEN_REFUSALS.en;
+  // NOMAD (crédit d'appels) : facteur non entier (prix de la grille / 0,11) : pas de « N crédits », message du crédit d'appels.
+  if (credits != null && !Number.isInteger(Number(credits))) return t.insufficient_call_credit_destination;
+  return t.insufficient_minutes_international.replace('{credits}', String(credits ?? ''));
+};
 
 /** Langue parlée du refus d'après le numéro de la ligne appelante : fr / es si c'est celle de son pays, sinon anglais (ligne absente ou illisible comprise). */
 export function spokenLanguage(linePhone) {
@@ -178,7 +189,7 @@ export function decideOutboundCall({ to, line, subscribed, minutes, recording = 
   if (!maxSeconds) {
     // Appel international à N crédits la minute : le solde ne couvre pas une minute internationale (message clair avec N).
     return creditFactor > 1
-      ? { ok: false, message: internationalInsufficientText('fr', creditFactor), key: 'insufficient_minutes_international', creditFactor }
+      ? { ok: false, message: internationalInsufficientText('fr', creditFactor), key: Number.isInteger(creditFactor) ? 'insufficient_minutes_international' : 'insufficient_call_credit_destination', creditFactor }
       : { ok: false, message: 'Solde de minutes insuffisant.', key: 'insufficient_minutes' };
   }
   // B.1 : `coveredSeconds` = part du solde RÉSERVÉE pour cet appel (startGraceCall) ; 0 : tout est déjà réservé par les appels en cours,
