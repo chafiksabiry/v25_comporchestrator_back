@@ -156,7 +156,7 @@ export async function ensureTravelerPlan() {
   const { SubscriptionPlan } = await import('../models/SubscriptionPlan.js');
   return SubscriptionPlan.findOneAndUpdate(
     { stripePriceId: TRAVELER_PLAN_PRICE_ID },
-    { $set: { name: TRAVELER_PLAN_NAME, price: TRAVELER_PRICE_CENTS / 100, currency: 'eur', description: 'NOMAD Traveler — 21 jours, paiement unique', metadata: { harx_product: 'callcenter', callcenter_tier: TRAVELER_TIER, 'ACTIVE LOCAL NUMBER (Included)': '1', traveler_days: String(TRAVELER_DAYS) } } },
+    { $set: { name: TRAVELER_PLAN_NAME, price: TRAVELER_PRICE_CENTS / 100, currency: 'eur', description: `NOMAD Traveler — ${TRAVELER_DAYS} jours, paiement unique`, metadata: { harx_product: 'callcenter', callcenter_tier: TRAVELER_TIER, 'ACTIVE LOCAL NUMBER (Included)': '1', traveler_days: String(TRAVELER_DAYS) } } },
     { upsert: true, new: true },
   );
 }
@@ -447,8 +447,8 @@ export async function expireTravelers({ now = Date.now(), dryRun = String(proces
   const deps = { ...expiryDeps(), ...d };
   const out = { ended: 0, released: 0, protected: 0, forfeited: 0, tokensForfeited: 0, failed: 0, dryRun };
   for (const sub of (await deps.dueSubscriptions(now)) || []) {
-    if (dryRun) { deps.log(`[dry-run] société ${sub.companyId} : NOMAD Traveler serait résilié (21 jours écoulés)`); continue; }
-    if (await deps.claimEnd(sub, now)) { out.ended += 1; deps.log(`société ${sub.companyId} : NOMAD Traveler résilié (21 jours écoulés)`); }
+    if (dryRun) { deps.log(`[dry-run] société ${sub.companyId} : NOMAD Traveler serait résilié (${TRAVELER_DAYS} jours écoulés)`); continue; }
+    if (await deps.claimEnd(sub, now)) { out.ended += 1; deps.log(`société ${sub.companyId} : NOMAD Traveler résilié (${TRAVELER_DAYS} jours écoulés)`); }
   }
   if (dryRun) return out;
   for (const sub of (await deps.pendingEnds()) || []) {

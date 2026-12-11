@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import MinutesCompany from '../models/MinutesCompany.js';
 import { Subscription } from '../models/Subscription.js';
 import { stripeService } from './stripeService.js';
+import { isInboundOnlyIncludedTier, tierOfPlan } from './nomadCredit.js';
 
 /**
  * Monthly communication minutes from plan metadata
@@ -259,6 +260,32 @@ export async function ensurePlanMinutesGranted(companyId) {
       minutes: typeof wallet?.minutes === 'number' ? wallet.minutes : 0,
       planName,
       grantKey,
+    };
+  }
+
+  // NOMAD (10/12/2026) : les minutes incluses ne couvrent que les appels reçus : versées à part (remises à `allowance` à chaque période,
+  // jamais ajoutées au crédit d'appels), une fois par période (même clé d'idempotence).
+  if (isInboundOnlyIncludedTier(tierOfPlan(plan))) {
+    const inbound = await MinutesCompany.findOneAndUpdate(
+      { companyId: oid, planGrantKeys: { $ne: grantKey } },
+      {
+        $set: { includedInboundMinutes: allowance },
+        $inc: { planMinutesGranted: allowance },
+        $addToSet: { planGrantKeys: grantKey },
+        $push: { credits: { at: grantedAt, minutes: allowance, planName, kind: 'plan_inbound', grantKey } },
+      },
+      { new: true }
+    );
+    const wallet = inbound || (await MinutesCompany.findOne({ companyId: oid }));
+    if (inbound) console.log(`[planMinutes] ${allowance} min reçues incluses pour l'entreprise ${companyId} (${planName}) key=${grantKey}`);
+    return {
+      granted: Boolean(inbound),
+      allowance,
+      minutes: typeof wallet?.minutes === 'number' ? wallet.minutes : 0,
+      includedInboundMinutes: Number(wallet?.includedInboundMinutes) || 0,
+      planName,
+      grantKey,
+      ...(inbound ? { grantedAt } : { alreadyGranted: true }),
     };
   }
 

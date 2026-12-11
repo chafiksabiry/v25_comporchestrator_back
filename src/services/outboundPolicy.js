@@ -1,6 +1,8 @@
 import InboundSettings from '../models/InboundSettings.js';
 import { PhoneNumber } from '../models/PhoneNumber.js';
-import { checkDestination, countryPrefixOf, effectiveOutboundPrefixes, toStrictE164 } from './outboundDestinations.js';
+import { DESTINATION_NOT_ALLOWED, checkDestination, refusalMessages, countryPrefixOf, effectiveOutboundPrefixes, isNomadOutOfTariff, toStrictE164 } from './outboundDestinations.js';
+import { isNomadCreditCompany } from './nomadCredit.js';
+import { nomadRate } from './nomadInternational.js';
 
 /**
  * Pays autorisés pour les appels sortants d'une entreprise : l'indicatif de sa ligne seulement (premier numéro lisible ; aucune donnée
@@ -52,5 +54,18 @@ export async function resolveCompanyHome(companyId, {
  */
 export async function checkCompanyDestination(companyId, raw, options = {}) {
   const policy = await resolveOutboundPolicy(companyId, options);
-  return checkDestination(raw, policy.prefixes, { lineCountry: policy.companyCountry });
+  let decision = checkDestination(raw, policy.prefixes, { lineCountry: policy.companyCountry });
+  const isCredit = options.isCreditCompany || isNomadCreditCompany;
+  // NOMAD (10/12/2026) : appels vers tous les pays au prix de la grille, affiché avant l'appel ; destinations sans prix refusées.
+  if (!decision.ok && (decision.reason === 'not_line_country' || decision.reason === 'country_not_enabled') && (await isCredit(companyId))) {
+    const to = toStrictE164(raw);
+    const home = await resolveCompanyHome(companyId, options);
+    if (to && nomadRate(home, to).cents !== null) decision = { ok: true, to };
+    else return { ok: false, code: DESTINATION_NOT_ALLOWED, reason: 'out_of_tariff', ...refusalMessages('out_of_tariff') };
+  }
+  // NOMAD (10/12/2026) : destinations hors tarif refusées avant l'appel (CGV, article 8).
+  if (decision.ok && isNomadOutOfTariff(decision.to) && (await isCredit(companyId))) {
+    return { ok: false, code: DESTINATION_NOT_ALLOWED, reason: 'out_of_tariff', ...refusalMessages('out_of_tariff') };
+  }
+  return decision;
 }

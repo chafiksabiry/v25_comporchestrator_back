@@ -122,7 +122,8 @@ export async function chargeGraceCall(row, durationSeconds, extraKeys = [], { Wa
   const seconds = Math.max(0, Math.round(Number(durationSeconds) || 0));
   const factor = Number(row.creditFactor) > 1 ? Number(row.creditFactor) : 1;
   const keys = [...new Set([row.callSid, ...(row.childSids || []), ...extraKeys].map((k) => String(k || '').trim()).filter(Boolean))];
-  const done = await debitMinutesClamped({ companyId: row.companyId, keys, cost: Math.ceil(seconds / 60) * factor, seconds, batch: keys.length > 1, Wallet });
+  const cost = Math.ceil(seconds / 60) * factor;
+  const done = await debitMinutesClamped({ companyId: row.companyId, keys, cost, seconds, batch: keys.length > 1, included: row.path === 'inbound' ? cost : 0, Wallet });
   return !done?.retryLater;
 }
 
@@ -183,6 +184,16 @@ const planOfRow = (row) => {
  * @returns {Promise<null | { coveredSeconds, reservedCredits, availableSeconds, graceStartsAt, deadline, limitSeconds }>}
  *   `availableSeconds` : solde libre (non réservé) au démarrage, base du timeLimit large du <Dial>.
  */
+/** Secondes couvertes par les minutes reçues incluses du mois (0 si aucune, ou lecture impossible). */
+async function includedInboundSeconds(companyId, Wallet) {
+  try {
+    const w = await Wallet.findOne({ companyId });
+    return Math.floor(Math.max(0, Number(w?.includedInboundMinutes) || 0)) * 60;
+  } catch {
+    return 0;
+  }
+}
+
 export async function startGraceCall({ callSid, companyId, path, creditFactor = 1, now = Date.now(), signal = null }, { Model = CallGraceDeadline, Wallet = MinutesCompany } = {}) {
   const sid = String(callSid || '').trim();
   if (!sid || !companyId) return null;
@@ -214,13 +225,15 @@ export async function startGraceCall({ callSid, companyId, path, creditFactor = 
   if (signal?.aborted) { await abandon(); return null; }
   const { amount, available } = await reserveCredits({ companyId, need: (TRANCHE_SECONDS / 60) * factor, creditFactor: factor, Wallet });
   if (signal?.aborted) { await unreserveCredits({ companyId, amount, Wallet }); await abandon(); return null; }
-  const coveredSeconds = Math.floor(amount / factor) * 60;
+  // NOMAD (10/12/2026) : un appel reçu est aussi couvert par les minutes reçues incluses du mois (non réservées : une seule ligne).
+  const bonusSeconds = path === 'inbound' ? await includedInboundSeconds(companyId, Wallet) : 0;
+  const coveredSeconds = Math.floor(amount / factor) * 60 + bonusSeconds;
   const plan = planGrace({ coveredSeconds, now });
   await Model.updateOne({ callSid: sid, reservationStatus: 'pending' }, { $set: {
     reservationStatus: amount > 0 ? 'held' : 'none', reservedCredits: amount, coveredSeconds, extensible: true,
     graceStartsAt: plan.graceStartsAt, deadline: plan.deadline, expiresAt: new Date(plan.deadline.getTime() + RETENTION_MS),
   } });
-  const availableSeconds = Math.floor(available / factor) * 60;
+  const availableSeconds = Math.floor(available / factor) * 60 + bonusSeconds;
   return { ...plan, reservedCredits: amount, availableSeconds, limitSeconds: graceLimitSeconds(availableSeconds) };
 }
 
@@ -406,7 +419,7 @@ export function clampDebit(cost, balance) {
  * @returns {Promise<null | { wallet: object, debit: number, waived: number } | { wallet: null, retryLater: true }>} null : déjà débité ;
  *   `retryLater` : le solde a changé à chaque essai (débits concurrents) — rien n'est débité, l'appel sera repris à la prochaine lecture du solde.
  */
-export async function debitMinutesClamped({ companyId, keys, cost, seconds, batch = false, Wallet = MinutesCompany, attempts = 3 }) {
+export async function debitMinutesClamped({ companyId, keys, cost, seconds, batch = false, included = 0, Wallet = MinutesCompany, attempts = 3 }) {
   const list = [...new Set((keys || []).map(String).filter(Boolean))];
   if (!companyId || !list.length) return null;
   // Un appel : `$ne` ; un lot (lecture du solde) : `$nin` / `$each`, comme avant.
@@ -418,18 +431,22 @@ export async function debitMinutesClamped({ companyId, keys, cost, seconds, batc
     const charged = new Set((wallet.chargedCallSids || []).map(String));
     if (list.some((k) => charged.has(k))) return null;
     const balance = Number(wallet.minutes) || 0;
-    const { debit, waived } = clampDebit(cost, balance);
+    // NOMAD (10/12/2026) : la part `included` du coût (appels reçus) est d'abord prise sur les minutes reçues incluses du mois.
+    const bucket = Math.max(0, Number(wallet.includedInboundMinutes) || 0);
+    const fromIncluded = Math.min(bucket, Math.max(0, Number(included) || 0), Math.max(0, Number(cost) || 0));
+    const { debit, waived } = clampDebit((Number(cost) || 0) - fromIncluded, balance);
+    const bucketFilter = fromIncluded > 0 ? { includedInboundMinutes: wallet.includedInboundMinutes } : {};
     const updated = await Wallet.findOneAndUpdate(
-      { companyId, chargedCallSids: keyFilter, minutes: wallet.minutes },
+      { companyId, chargedCallSids: keyFilter, minutes: wallet.minutes, ...bucketFilter },
       {
-        $inc: { minutes: -debit, consumedSeconds: Number(seconds) || 0, ...(waived > 0 ? { graceWaivedMinutes: waived } : {}) },
+        $inc: { minutes: -debit, consumedSeconds: Number(seconds) || 0, ...(fromIncluded > 0 ? { includedInboundMinutes: -fromIncluded } : {}), ...(waived > 0 ? { graceWaivedMinutes: waived } : {}) },
         $addToSet: { chargedCallSids: single ? list[0] : { $each: list } },
       },
       { new: true }
     );
     if (updated) {
       if (waived > 0) console.log(`[minutes-grace] ${waived} crédit(s) non facturé(s) (solde à zéro) pour l'entreprise ${companyId}`);
-      return { wallet: updated, debit, waived };
+      return { wallet: updated, debit, waived, fromIncluded };
     }
   }
   return { wallet: null, retryLater: true };
