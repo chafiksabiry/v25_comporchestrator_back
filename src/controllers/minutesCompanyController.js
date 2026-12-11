@@ -45,6 +45,8 @@ async function readMinutes(companyId, res) {
           ? [...wallet.credits].sort((a, b) => new Date(b.at) - new Date(a.at))
           : [],
         consumedSeconds,
+        // NOMAD (11/12/2026) : minutes incluses du mois réservées aux appels reçus (hors crédit d'appels), lues par le portail.
+        includedInboundMinutes: Math.max(0, Number(wallet.includedInboundMinutes) || 0),
         limitReached: minutes <= 0,
       }
     });
