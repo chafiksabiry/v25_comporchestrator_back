@@ -373,7 +373,7 @@ export const paymentCheckoutController = {
    */
   async initTravelerCheckout(req, res) {
     try {
-      const { companyId, chosenNumber, currency: askedCurrency, returnUrl, apiBaseUrl, uiMode } = req.body || {};
+      const { companyId, chosenNumber, currency: askedCurrency, returnUrl, apiBaseUrl, uiMode, dataDestination } = req.body || {};
       const embedded = uiMode === 'embedded';
       if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) return res.status(400).json({ error: 'Valid companyId is required', code: 'INVALID_COMPANY' });
       const access = await guardCompanyAccess(req, res, companyId, { ownerOnly: true });
@@ -386,8 +386,18 @@ export const paymentCheckoutController = {
       if (!availability.available) return res.status(409).json({ error: 'NUMBER_NO_LONGER_AVAILABLE', code: 'NUMBER_NO_LONGER_AVAILABLE' });
       if (!stripeService.isConfigured()) return res.status(503).json({ error: 'Stripe not configured', code: 'STRIPE_UNAVAILABLE' });
       // Prix et devise fixés par le pays du numéro choisi (Canada : 14,99 $ CA ; US 9,99 $ ; UK 9,99 £ ; FR 9,99 €), jamais par la demande.
-      const price = travelerPriceFor(gate.chosen.country);
-      if (!price) return res.status(400).json({ error: 'TRAVELER_NUMBER_NOT_ALLOWED', code: 'TRAVELER_NUMBER_NOT_ALLOWED' });
+      const basePrice = travelerPriceFor(gate.chosen.country);
+      if (!basePrice) return res.status(400).json({ error: 'TRAVELER_NUMBER_NOT_ALLOWED', code: 'TRAVELER_NUMBER_NOT_ALLOWED' });
+      // Traveler+ (15/12/2026) : 3 Go de data dans la destination, prix de la zone de destination dans la devise du numéro.
+      let price = basePrice;
+      let dataPlan = null;
+      if (dataDestination) {
+        const plus = (await import('../services/travelerPlus.js'));
+        const p = plus.travelerPlusPriceFor(gate.chosen.country, dataDestination);
+        if (!p) return res.status(400).json({ error: 'DATA_DESTINATION_NOT_AVAILABLE', code: 'DATA_DESTINATION_NOT_AVAILABLE' });
+        price = { cents: p.cents, currency: p.currency };
+        dataPlan = { destination: p.destination, zone: p.zone, gb: plus.TRAVELER_PLUS_DATA_GB, days: plus.TRAVELER_PLUS_DATA_DAYS };
+      }
       const currency = price.currency;
       void askedCurrency;
       const payment = await CompanyPayment.create({
@@ -397,7 +407,7 @@ export const paymentCheckoutController = {
         amount: price.cents,
         currency,
         status: 'pending',
-        meta: { userId: String(access.userId), companyId: String(companyId), chosenNumber: gate.chosen, offer: 'nomad_traveler', days: TRAVELER_DAYS },
+        meta: { userId: String(access.userId), companyId: String(companyId), chosenNumber: gate.chosen, offer: dataPlan ? 'nomad_traveler_plus' : 'nomad_traveler', days: TRAVELER_DAYS, ...(dataPlan ? { dataPlan } : {}) },
       });
       const returnBase = stripeReturnBase();
       const returnTo = sanitizePaymentReturnUrl(returnUrl, `${returnBase}/`);
@@ -407,7 +417,7 @@ export const paymentCheckoutController = {
         const session = await stripeService.createOneShotCheckoutSession({
           amountCents: price.cents,
           currency,
-          productName: `NOMAD Traveler — ${TRAVELER_DAYS} jours`,
+          productName: dataPlan ? `NOMAD Traveler+ — ${TRAVELER_DAYS} jours + ${dataPlan.gb} Go de data (${dataPlan.destination})` : `NOMAD Traveler — ${TRAVELER_DAYS} jours`,
           successUrl: `${returnBase}/stripe-return.html?${successQuery.toString()}&session_id={CHECKOUT_SESSION_ID}`,
           cancelUrl: `${returnBase}/stripe-cancel.html?paymentId=${payment._id}&returnTo=${encodeURIComponent(returnTo)}`,
           clientReferenceId: payment._id,
@@ -447,11 +457,14 @@ export const paymentCheckoutController = {
       // NOMAD Traveler : issue de l'achat du numéro (faite pendant l'exécution du paiement), comme la confirmation d'abonnement NOMAD.
       const done = async () => {
         let numberPurchase;
+        let dataEsim;
         if (payment.purpose === 'traveler_purchase') {
-          const np = (await CompanyPayment.findById(payment._id).select('meta.numberPurchase').lean())?.meta?.numberPurchase;
+          const meta = (await CompanyPayment.findById(payment._id).select('meta.numberPurchase meta.esim').lean())?.meta;
+          const np = meta?.numberPurchase;
           if (np?.status) numberPurchase = { status: np.status, ...(np.phoneNumber ? { phoneNumber: np.phoneNumber } : {}) };
+          if (meta?.esim?.status) dataEsim = { status: (await import('../services/travelerPlus.js')).publicEsimView(meta.esim)?.status };
         }
-        return res.status(200).json({ success: true, status: payment.status, purpose: payment.purpose, ...(numberPurchase ? { numberPurchase } : {}) });
+        return res.status(200).json({ success: true, status: payment.status, purpose: payment.purpose, ...(numberPurchase ? { numberPurchase } : {}), ...(dataEsim ? { dataEsim } : {}) });
       };
 
       if (payment.status === 'succeeded') {
