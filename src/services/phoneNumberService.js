@@ -838,7 +838,8 @@ class PhoneNumberService {
         || (gbLocal ? config.twilioGbBundleSid || null : null)
         || (gbMobile ? config.twilioGbMobileBundleSid || gbMobileAuto?.bundleSid || null : null);
       const currentAddressSid = addressSid
-        || (frNational ? config.twilioFrenchNationalAddressSid || null : null)
+        // Dossier National : d'abord l'adresse déjà acceptée par ce dossier (lue chez Twilio), sinon celle configurée.
+        || (frNational ? this._nationalAddressSid || config.twilioFrenchNationalAddressSid || null : null)
         || (phoneNumber.startsWith('+33') ? config.twilioFrenchAddressSid : null)
         || (gbLocal ? config.twilioGbAddressSid || null : null)
         || (gbMobile ? (config.twilioGbMobileBundleSid ? config.twilioGbMobileAddressSid : gbMobileAuto?.addressSid) || null : null);
@@ -883,8 +884,12 @@ class PhoneNumberService {
           console.warn(`[telephony] ${phoneNumber} refusé avec le dossier National (21649) : nouvel essai avec le dossier Local.`);
           purchasedNumber = await this.twilioClient.incomingPhoneNumbers.create({ ...purchaseOptions, bundleSid: config.twilioFrenchBundleSid, addressSid: config.twilioFrenchAddressSid });
         } else {
-        const canRetry = firstError?.code === 21649 && !bundleSid && phoneNumber.startsWith('+33')
-          && nationalBundle && nationalBundle !== currentBundleSid;
+        // 15/12 : un +339 acheté directement avec le dossier National et une adresse hors du dossier (21651) est aussi
+        // retenté avec les adresses rattachées au dossier, lues chez Twilio (régression du 28/11 : plus aucun +339 n'aboutissait).
+        const nationalAddressMismatch = firstError?.code === 21651 && !bundleSid && !addressSid && frNational
+          && nationalBundle && nationalBundle === currentBundleSid;
+        const canRetry = nationalAddressMismatch || (firstError?.code === 21649 && !bundleSid && phoneNumber.startsWith('+33')
+          && nationalBundle && nationalBundle !== currentBundleSid);
         if (!canRetry) throw firstError;
         console.warn(`[telephony] ${phoneNumber} refusé avec le dossier Local (21649) : nouvel essai avec le dossier National ${nationalBundle}.`);
         // L'adresse doit être contenue dans le dossier National. On essaie, dans l'ordre : la dernière qui a fonctionné,
