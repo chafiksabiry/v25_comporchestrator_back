@@ -100,7 +100,10 @@ export async function listPublishedPlans(options = {}, deps = {}) {
         if (!dbPlan.stripePriceId) return null;
 
         let effectivePriceId = dbPlan.stripePriceId;
-        if (stripe.isConfigured()) {
+        // Prix déjà présent dans la liste des prix ACTIFS lue ci-dessus : publié tel quel, sans relecture un par un. Les relectures
+        // parallèles (une par forfait, à chaque visite) dépassaient la limite d'appels Stripe : des forfaits valides disparaissaient au hasard.
+        const listed = stripePrices.some((p) => p.id === effectivePriceId);
+        if (stripe.isConfigured() && !listed) {
           try {
             effectivePriceId = await stripe.resolveSubscriptionPriceId({
               priceId: dbPlan.stripePriceId,
