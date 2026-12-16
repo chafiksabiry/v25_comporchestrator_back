@@ -373,7 +373,7 @@ export const paymentCheckoutController = {
    */
   async initTravelerCheckout(req, res) {
     try {
-      const { companyId, chosenNumber, currency: askedCurrency, returnUrl, apiBaseUrl, uiMode, dataDestination } = req.body || {};
+      const { companyId, chosenNumber, currency: askedCurrency, returnUrl, apiBaseUrl, uiMode, dataDestination, dataPack } = req.body || {};
       const embedded = uiMode === 'embedded';
       if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) return res.status(400).json({ error: 'Valid companyId is required', code: 'INVALID_COMPANY' });
       const access = await guardCompanyAccess(req, res, companyId, { ownerOnly: true });
@@ -388,15 +388,15 @@ export const paymentCheckoutController = {
       // Prix et devise fixés par le pays du numéro choisi (Canada : 14,99 $ CA ; US 9,99 $ ; UK 9,99 £ ; FR 9,99 €), jamais par la demande.
       const basePrice = travelerPriceFor(gate.chosen.country);
       if (!basePrice) return res.status(400).json({ error: 'TRAVELER_NUMBER_NOT_ALLOWED', code: 'TRAVELER_NUMBER_NOT_ALLOWED' });
-      // Traveler+ (15/12/2026) : 3 Go de data dans la destination, prix de la zone de destination dans la devise du numéro.
+      // Traveler+ (16/12/2026) : pack data choisi (1, 3 ou 10 Go) dans la destination, prix du pays de destination dans la devise du numéro.
       let price = basePrice;
       let dataPlan = null;
       if (dataDestination) {
         const plus = (await import('../services/travelerPlus.js'));
-        const p = plus.travelerPlusPriceFor(gate.chosen.country, dataDestination);
+        const p = plus.travelerPlusPriceFor(gate.chosen.country, dataDestination, dataPack ?? 1);
         if (!p) return res.status(400).json({ error: 'DATA_DESTINATION_NOT_AVAILABLE', code: 'DATA_DESTINATION_NOT_AVAILABLE' });
         price = { cents: p.cents, currency: p.currency };
-        dataPlan = { destination: p.destination, zone: p.zone, gb: plus.TRAVELER_PLUS_DATA_GB, days: plus.TRAVELER_PLUS_DATA_DAYS };
+        dataPlan = { destination: p.destination, pack: p.pack, gb: p.gb, days: p.days };
       }
       const currency = price.currency;
       void askedCurrency;
