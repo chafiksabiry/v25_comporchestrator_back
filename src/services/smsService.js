@@ -4,7 +4,7 @@ import { smsSegments, MAX_SMS_PARTS } from './smsSegments.js';
 import { COUNTRY_CATALOG, callingInfoOf, checkDestination, countryPrefixOf, toStrictE164 } from './outboundDestinations.js';
 import { smsStatusCallbackUrl, syncLineSms } from './smsLine.js';
 import { maskNumber } from './inboundWebhook.js';
-import { isNomadCreditCompany } from './nomadCredit.js';
+import { NOMAD_CREDIT_TIER, creditTierOfCompany, smsAllowedForTier } from './nomadCredit.js';
 
 /**
  * SMS d'une ligne HARX (maquette SMS validée par le fondateur le 28/11/2026) : règles de gestion en un seul endroit.
@@ -21,6 +21,9 @@ import { isNomadCreditCompany } from './nomadCredit.js';
  *  - Conversations conservées par entreprise et par ligne ; le nom du contact HARX remplace le numéro.
  *  - NOMAD (10/12/2026, « coût SMS = coût minute ») : le solde est le crédit d'appels (minutes) ; chaque partie envoyée OU reçue décompte
  *    1 minute ; un SMS reçu n'est jamais refusé (débit borné par le solde, jamais négatif).
+ *  - Offres (16/12/2026) : NOMAD (`nomad_solo`) est « sans SMS » : envoi refusé (403 SMS_NOT_IN_OFFER, avant tout appel Twilio et sans
+ *    débit) et SMS reçus ignorés (ni enregistrés, ni décomptés, ni notifiés ; seulement journalisés). EXPAT (`nomad_expat`) : SMS envoyés
+ *    et reçus, 1 partie = 1 minute EXPAT (0,15) du crédit. NOMAD Traveler : inchangé (1 partie = 1 minute Traveler).
  * Dépendances injectables (`deps`) pour les tests : modèles, client Twilio, notifications, `creditMode`.
  */
 export const SMS_TAG = '[sms]';
@@ -32,6 +35,7 @@ export const SMS_TOO_LONG = 'SMS_TOO_LONG';
 export const SMS_SEND_FAILED = 'SMS_SEND_FAILED';
 export const SMS_DESTINATION_UNAVAILABLE = 'SMS_DESTINATION_UNAVAILABLE';
 export const SMS_COUNTRY_MISMATCH = 'SMS_COUNTRY_MISMATCH';
+export const SMS_NOT_IN_OFFER = 'SMS_NOT_IN_OFFER';
 export const MAX_SMS_CHARS = 1600;
 
 export const SMS_MESSAGES = Object.freeze({
@@ -42,6 +46,14 @@ export const SMS_MESSAGES = Object.freeze({
   [SMS_SEND_FAILED]: 'Le SMS n’a pas pu être envoyé. Vos SMS ne sont pas décomptés.',
   [SMS_NO_LINE]: 'Aucune ligne active.',
   [SMS_DESTINATION_UNAVAILABLE]: 'Les SMS vers ce pays ne sont pas disponibles pour le moment. Aucun SMS n’a été décompté.',
+  [SMS_NOT_IN_OFFER]: 'Les SMS ne sont pas inclus dans l’offre NOMAD. Passez à EXPAT pour envoyer et recevoir des SMS. Vos appels fonctionnent comme d’habitude.',
+});
+
+/** Refus « SMS hors offre » (NOMAD sans SMS, 16/12/2026) dans les 4 langues du portail (le français reste dans `message`). */
+export const NOT_IN_OFFER_TEXTS = Object.freeze({
+  messageEn: 'Texts are not included in the NOMAD plan. Switch to EXPAT to send and receive texts. Your calls work as usual.',
+  messageEs: 'Los SMS no están incluidos en la oferta NOMAD. Cambie a EXPAT para enviar y recibir SMS. Sus llamadas funcionan como siempre.',
+  messageAr: 'الرسائل القصيرة غير مشمولة في باقة NOMAD. انتقل إلى EXPAT لإرسال الرسائل القصيرة واستقبالها. تعمل مكالماتك كالمعتاد.',
 });
 
 /** Refus « destination non disponible » dans les 4 langues du portail (le français reste dans `message`). */
@@ -141,10 +153,26 @@ export async function lineHasSms(line, deps = {}) {
   }
 }
 
-/** Société NOMAD au crédit d'appels : ses SMS sont décomptés de ses minutes (1 partie = 1 minute). */
+/** Palier au crédit d'appels de la société (EXPAT, NOMAD, Traveler) ou null ; `deps.creditTier` injectable (tests). */
+async function creditTierOf(companyId, deps) {
+  if (deps.creditTier !== undefined) return deps.creditTier;
+  return creditTierOfCompany(companyId, deps);
+}
+
+/** Société au crédit d'appels (EXPAT, NOMAD Traveler) : ses SMS sont décomptés de ses minutes (1 partie = 1 minute du crédit). */
 async function creditModeOf(companyId, deps) {
   if (typeof deps.creditMode === 'boolean') return deps.creditMode;
-  return isNomadCreditCompany(companyId, deps);
+  return (await creditTierOf(companyId, deps)) !== null;
+}
+
+/** SMS compris dans l'offre de la société ? NOMAD (`nomad_solo`) : non depuis le 16/12/2026 ; toutes les autres : oui. */
+export async function smsInOffer(companyId, deps = {}) {
+  return smsAllowedForTier(await creditTierOf(companyId, deps));
+}
+
+/** Refus 403 SMS_NOT_IN_OFFER (NOMAD sans SMS), avant tout appel Twilio et tout débit. */
+async function requireSmsInOffer(companyId, deps) {
+  if (!(await smsInOffer(companyId, deps))) throw new SmsError(403, SMS_NOT_IN_OFFER, { ...NOT_IN_OFFER_TEXTS, offer: NOMAD_CREDIT_TIER });
 }
 
 async function minutesWallet(deps) {
@@ -237,12 +265,17 @@ export async function contactNames(companyId, numbers, deps = {}) {
 export async function smsStatus(companyId, deps = {}) {
   const line = await smsLineOf(companyId, deps);
   if (!line) return { available: false, line: null, balance: 0, purchasedSms: 0, unread: 0, countryPrefix: null, countryIso: null };
+  // NOMAD sans SMS (16/12/2026) : `available: false`, `inOffer: false` et le code du refus (le portail affiche « Sans SMS »).
+  if (!(await smsInOffer(companyId, deps))) {
+    return { available: false, inOffer: false, code: SMS_NOT_IN_OFFER, message: SMS_MESSAGES[SMS_NOT_IN_OFFER], ...NOT_IN_OFFER_TEXTS, line: { id: String(line._id), phoneNumber: line.phoneNumber, sms: false }, balance: 0, purchasedSms: 0, unread: 0, countryPrefix: countryPrefixOf(toStrictE164(line.phoneNumber)) || null, countryIso: smsCountryOf(toStrictE164(line.phoneNumber)) };
+  }
   const sms = await lineHasSms(line, deps);
   const { sms: balance, purchasedSms, credit = false } = await smsBalance(companyId, deps);
   const { SmsMessage } = await models(deps);
   const unread = sms ? await SmsMessage.countDocuments({ companyId: oid(companyId), lineNumber: line.phoneNumber, direction: 'inbound', readAt: null }) : 0;
   return {
     available: sms,
+    inOffer: true,
     line: { id: String(line._id), phoneNumber: line.phoneNumber, sms },
     balance,
     purchasedSms,
@@ -336,6 +369,7 @@ export async function smsCostFor(line, rawTo, parts) {
 export async function quoteSms({ companyId, to, segments = 1 }, deps = {}) {
   const parts = Number(segments);
   if (!Number.isInteger(parts) || parts < 1 || parts > MAX_SMS_PARTS) throw new SmsError(400, 'invalid_segments', { message: 'Nombre de parties invalide.', maxParts: MAX_SMS_PARTS });
+  await requireSmsInOffer(companyId, deps);
   const line = await requireSmsLine(companyId, deps);
   const { sms } = await smsBalance(companyId, deps);
   try {
@@ -353,6 +387,7 @@ export async function quoteSms({ companyId, to, segments = 1 }, deps = {}) {
  * @returns {Promise<{ message: object, balance: number }>}
  */
 export async function sendSms({ companyId, userId = null, to, body }, deps = {}) {
+  await requireSmsInOffer(companyId, deps);
   const line = await requireSmsLine(companyId, deps);
   const text = String(body ?? '').replace(/\r\n/g, '\n').trim();
   if (!text) throw new SmsError(400, SMS_EMPTY);
@@ -418,6 +453,11 @@ export async function recordInbound({ To, From, Body, MessageSid, NumSegments } 
   const { SmsMessage, PhoneNumber } = await models(deps);
   const line = await PhoneNumber.findOne({ phoneNumber: to, status: 'active' }).lean();
   if (!line?.companyId) return { stored: false, reason: 'unknown_line' };
+  // NOMAD sans SMS (16/12/2026) : SMS reçu ignoré (ni enregistré, ni décompté, ni notifié), seulement journalisé.
+  if (!(await smsInOffer(line.companyId, deps))) {
+    console.info(`${SMS_TAG} SMS reçu sur ${maskNumber(to)} ignoré : SMS non inclus dans l'offre NOMAD.`);
+    return { stored: false, reason: 'not_in_offer', companyId: String(line.companyId) };
+  }
   const text = String(Body ?? '').slice(0, MAX_SMS_CHARS);
   const seg = smsSegments(text);
   const r = await SmsMessage.updateOne(
@@ -427,7 +467,7 @@ export async function recordInbound({ To, From, Body, MessageSid, NumSegments } 
   );
   const inserted = Boolean(r.upsertedCount);
   if (inserted) {
-    // NOMAD (10/12/2026) : 1 minute du crédit par partie reçue, bornée par le solde (le SMS est toujours reçu).
+    // Crédit d'appels (EXPAT, Traveler ; 10/12/2026) : 1 minute du crédit par partie reçue, bornée par le solde (le SMS est toujours reçu).
     if (await creditModeOf(line.companyId, deps)) {
       try {
         const Wallet = await minutesWallet(deps);

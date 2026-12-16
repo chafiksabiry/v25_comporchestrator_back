@@ -17,11 +17,20 @@ import { callingInfoOf, isPremiumRate, toStrictE164 } from './outboundDestinatio
  */
 
 export const NOMAD_TIER = 'nomad_solo';
+/**
+ * EXPAT (décision du fondateur du 16/12/2026) : identique à NOMAD (abonnement mensuel Stripe, produit `harx_product=callcenter` et
+ * `callcenter_tier=nomad_expat`, 1 ligne, 15 minutes REÇUES incluses par mois, 20 000 jetons IA, mêmes pays de numéro, même cycle de vie
+ * du numéro, mêmes exclusions du mois offert) SAUF : minute du crédit d'appels à 0,15 (nomadCredit.js), SMS envoyés et reçus (1 partie
+ * = 1 minute EXPAT), et prix mensuel = 1,5 × NOMAD arrondi à x,99 (13,99 € / 11,99 $ / 14,99 £ / 14,99 $ CA). Le prix est lu dans
+ * Stripe comme pour NOMAD (métadonnées du produit) : aucun identifiant de prix n'est écrit dans le code. NOMAD devient « sans SMS ».
+ */
+export const EXPAT_TIER = 'nomad_expat';
 export const TRAVELER_TIER = 'nomad_traveler';
 
 /** Minutes incluses par palier (prioritaires sur les métadonnées Stripe : règle de gestion, pas un réglage). */
 export { INCLUDED_MINUTES_BY_TIER };
 export const NOMAD_INCLUDED_MINUTES = INCLUDED_MINUTES_BY_TIER[NOMAD_TIER];
+export const EXPAT_INCLUDED_MINUTES = INCLUDED_MINUTES_BY_TIER[EXPAT_TIER];
 export const TRAVELER_INCLUDED_MINUTES = INCLUDED_MINUTES_BY_TIER[TRAVELER_TIER];
 /**
  * Jetons IA inclus dans NOMAD Traveler (décision du fondateur du 27/11/2026) : 20 000, comme le mois NOMAD, accordés UNE fois par achat
