@@ -535,6 +535,7 @@ async function resolveSubscriptionPriceId({ priceId, planName }) {
       return candidate;
     } catch (err) {
       if (isTestLiveMismatchError(err)) return { mismatch: true, candidate };
+      console.warn(`[stripe] lecture du tarif ${candidate} impossible :`, err?.code || err?.type || '', err?.message || err);
       return null;
     }
   };
