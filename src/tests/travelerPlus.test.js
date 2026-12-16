@@ -36,13 +36,13 @@ const fakeClient = (over = {}) => {
   };
 };
 
-test('prix Traveler+ : data du pays de destination (formule) + part numéro + eSIM 2,50, devise du numéro', () => {
-  // Émirats, 3 Go 15 j : data (formule) + 5 € + 2,50 €.
+test('prix Traveler+ : data du pays de destination (formule) + part numéro + eSIM 2,99, devise du numéro', () => {
+  // Émirats, 3 Go 15 j : data (formule) + 5 € + 2,99 €.
   const ae = plus.dataPriceCents('EUR', 'AE', 1);
   assert.equal(ae % 100, 99, 'arrondi au .99');
-  assert.deepEqual(plus.travelerPlusPriceFor('FR', 'AE', 1), { cents: ae + 500 + 250, currency: 'EUR', destination: 'AE', pack: 1, gb: 3, days: 15, dataCents: ae, esimCents: 250 });
+  assert.deepEqual(plus.travelerPlusPriceFor('FR', 'AE', 1), { cents: ae + 500 + 299, currency: 'EUR', destination: 'AE', pack: 1, gb: 3, days: 15, dataCents: ae, esimCents: 299 });
   assert.ok(plus.dataPriceCents('EUR', 'AE', 0) < ae && ae < plus.dataPriceCents('EUR', 'AE', 2));
-  assert.equal(plus.travelerPlusPriceFor('GB', 'AE', 1).cents, plus.dataPriceCents('GBP', 'AE', 1) + 700 + 250);
+  assert.equal(plus.travelerPlusPriceFor('GB', 'AE', 1).cents, plus.dataPriceCents('GBP', 'AE', 1) + 700 + 199, 'eSIM en £ : 1,99');
   assert.equal(plus.travelerPlusPriceFor('FR', 'MA').pack, 1, 'pack par défaut : 3 Go');
   assert.equal(plus.travelerPlusPriceFor('FR', 'AE', 3), null, 'pack inconnu');
   assert.equal(plus.travelerPlusPriceFor('FR', 'ZZ', 1), null, 'destination inconnue');
@@ -102,15 +102,15 @@ test('vue client : lien d’installation iPhone, jamais le coût ni les référe
   assert.equal(plus.publicEsimView({ status: 'waiting_activation', destination: 'MA' }).status, 'preparing');
 });
 
-test('data seule : prix du pack + eSIM 2,50 dans la devise choisie, montant contrôlé avant commande', async () => {
+test('data seule : prix du pack + eSIM 2,99 dans la devise choisie, montant contrôlé avant commande', async () => {
   const ae = plus.dataPriceCents('EUR', 'AE', 1);
-  assert.deepEqual(plus.travelerDataPriceFor('EUR', 'AE', 1), { cents: ae + 250, currency: 'EUR', destination: 'AE', pack: 1, gb: 3, days: 15, dataCents: ae, esimCents: 250 });
+  assert.deepEqual(plus.travelerDataPriceFor('EUR', 'AE', 1), { cents: ae + 299, currency: 'EUR', destination: 'AE', pack: 1, gb: 3, days: 15, dataCents: ae, esimCents: 299 });
   assert.equal(plus.travelerDataPriceFor('AED', 'FR', 1).currency, 'AED', 'devise convertible du client');
-  assert.equal(plus.travelerDataPriceFor('AED', 'FR', 1).cents, plus.dataPriceCents('AED', 'FR', 1) + 950, 'eSIM convertie : 9,50 AED');
-  assert.equal(plus.travelerDataPriceFor('USD', 'AE', 0).cents, plus.dataPriceCents('USD', 'AE', 0) + 250);
+  assert.equal(plus.travelerDataPriceFor('AED', 'FR', 1).cents, plus.dataPriceCents('AED', 'FR', 1) + 999, 'eSIM convertie : 9,99 AED');
+  assert.equal(plus.travelerDataPriceFor('USD', 'AE', 0).cents, plus.dataPriceCents('USD', 'AE', 0) + 299);
   assert.equal(plus.travelerDataPriceFor('MAD', 'AE', 1), null, 'devise hors offre');
   assert.equal(plus.travelerDataPriceFor('EUR', 'ZZ', 1), null, 'destination inconnue');
-  const pay = { _id: 'd1', amount: ae + 250, currency: 'eur', meta: { dataPlan: { destination: 'AE', pack: 1, gb: 3, days: 15 } } };
+  const pay = { _id: 'd1', amount: ae + 299, currency: 'eur', meta: { dataPlan: { destination: 'AE', pack: 1, gb: 3, days: 15 } } };
   const CompanyPayment = memoryPayments(pay);
   const r = await plus.fulfillTravelerData(pay, { CompanyPayment, ordersEnabled: false });
   assert.equal(r.esim.status, 'waiting_activation');
