@@ -41,7 +41,7 @@ import { notifyCompany } from '../services/companyNotificationService.js';
 import { createVoiceToken, pushCredentialFor, VOICE_TOKEN_TTL_S } from '../services/voiceTokenService.js';
 import MinutesCompany from '../models/MinutesCompany.js';
 import { syncMinutesFromCalls } from './escrowController.js';
-import { insufficientInternationalMessages, outboundCreditFactor, outboundCreditDecision, recordCallDecision } from '../services/creditCoefficient.js';
+import { insufficientInternationalMessages, outboundCreditDecision, recordCallDecision } from '../services/creditCoefficient.js';
 import { ensurePlanMinutesGranted } from '../services/planMinutesGrant.js';
 import { decideOutboundCall, ensureOutboundApp, freshMinutesBalance, maxSecondsForBalance, normalizeOutboundDestination, outboundTicketRole, refusal, SECRETARY_OUTBOUND_BLOCKED, secretaryOutboundAllowed, signOutboundTicket, MINUTES_INSUFFICIENT_CODE, MINUTES_INSUFFICIENT_MESSAGE, spokenLanguage, spokenRefusal, SPOKEN_REFUSALS } from '../services/browserOutbound.js';
 import { billLineCallEnd, transferResult } from './callTransferController.js';
@@ -2677,7 +2677,7 @@ class PhoneNumberController {
       // B.1 : compte rendu de fin TOUJOURS demandé (action du <Dial> vers line-call-end, signée) : débit puis réserve rendue à la fin.
       const sidForEnd = String(req.body?.CallSid || '').trim();
       let decisionAction = sidForEnd ? `https://${req.get('host')}${LINE_CALL_END_PATH}?t=${signLineCallEnd({ secret: config.twilioAuthToken, callSid: sidForEnd })}` : null;
-      let decision = decideOutboundCall({ to, line: callerLine, subscribed: Boolean(limits), minutes, recording, creditFactor, action: decisionAction });
+      let decision = decideOutboundCall({ to, line: callerLine, subscribed: Boolean(limits), minutes, recording, creditFactor, callCredit: credit.callCredit === true, action: decisionAction });
       if (!decision.ok) {
         console.warn(`[browser-outbound] refusé pour l'entreprise ${companyId} : ${decision.message}`);
         return send(spokenRefusal(decision.key, spokenLanguage(callerLine?.phoneNumber), { credits: decision.creditFactor }));
@@ -2698,7 +2698,7 @@ class PhoneNumberController {
           credit = await outboundCreditDecision({ companyId, limits, to, lineNumber: callerLine?.phoneNumber });
           creditFactor = credit.factor;
           decisionAction = `https://${req.get('host')}${LINE_CALL_END_PATH}?t=${signLineCallEnd({ secret: config.twilioAuthToken, callSid: sidForLine })}`;
-          decision = decideOutboundCall({ to, line: callerLine, subscribed: Boolean(limits), minutes, recording, creditFactor, action: decisionAction });
+          decision = decideOutboundCall({ to, line: callerLine, subscribed: Boolean(limits), minutes, recording, creditFactor, callCredit: credit.callCredit === true, action: decisionAction });
         } catch (error) {
           console.error('[browser-outbound] contrôle de ligne ignoré :', error?.message || error);
         }
@@ -2862,10 +2862,13 @@ class PhoneNumberController {
     const balance = Number(minutes);
     // Destination internationale à N crédits la minute : le solde doit couvrir au moins une minute internationale entière.
     let creditsPerMinute = 1;
+    let callCredit = null;
     if (to) {
       let planLimits = null;
       try { planLimits = await loadCompanyPlanLimits(companyId); } catch { planLimits = null; }
-      creditsPerMinute = await outboundCreditFactor({ companyId, limits: planLimits, to });
+      const credit = await outboundCreditDecision({ companyId, limits: planLimits, to });
+      creditsPerMinute = credit.factor;
+      callCredit = credit.callCredit === true;
     }
     if (creditsPerMinute > 1) {
       if (Number.isFinite(balance) && Math.floor(balance) >= creditsPerMinute) return null;
@@ -2877,7 +2880,7 @@ class PhoneNumberController {
         zone: 'international',
         creditsPerMinute,
         balance: Number.isFinite(balance) ? balance : 0,
-        ...insufficientInternationalMessages(creditsPerMinute),
+        ...insufficientInternationalMessages(creditsPerMinute, callCredit),
       };
     }
     if (Number.isFinite(balance) && Math.floor(balance) >= 1) return null;

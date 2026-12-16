@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { PhoneNumber } from '../models/PhoneNumber.js';
 import { loadSeatContext } from './seats.js';
+import { isNomadTier } from './callcenterTier.js';
 import { voiceIdentity } from './voicePresenceService.js';
 
 /**
@@ -26,7 +27,7 @@ const fail = (status, code, message) => new AssignmentError(status, code, messag
 export function offerKind(limits) {
   if (limits?.product !== 'callcenter') return 'other';
   if (limits.callcenterTier === 'accueil') return 'accueil';
-  if (limits.callcenterTier === 'nomad_solo' || limits.callcenterTier === 'nomad_traveler') return 'nomad';
+  if (isNomadTier(limits.callcenterTier)) return 'nomad';
   if (limits.callcenterTier === 'full_scope' || limits.callcenterTier === 'multi_clients') return 'agents';
   return 'other';
 }

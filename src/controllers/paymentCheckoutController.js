@@ -10,14 +10,14 @@ import { bundleAmountCents, bundleLabel, parseBundleQuantities } from '../servic
 import { config } from '../config/env.js';
 import { paypalCaptureId, paypalCaptureNotCompleted, paypalOrderMismatch, stripeSessionMismatch } from '../services/paymentVerification.js';
 import { FALLBACK_PURCHASE_CURRENCY, formatAmountLabel, offerPurchaseCurrency } from '../services/purchaseCurrency.js';
-import { blockCentsFor, minutePacksFor, MINUTE_BLOCK, NOMAD_INCLUDED_MINUTES, TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, travelerPriceFor, NOMAD_ACTIVE_COUNTRIES, NOMAD_SOON_COUNTRIES } from '../services/nomadOffers.js';
+import { blockCentsFor, minutePacksFor, MINUTE_BLOCK, EXPAT_INCLUDED_MINUTES, EXPAT_TIER, NOMAD_INCLUDED_MINUTES, TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, travelerPriceFor, NOMAD_ACTIVE_COUNTRIES, NOMAD_SOON_COUNTRIES } from '../services/nomadOffers.js';
 import { MAX_SMS_PER_PURCHASE, SMS_BLOCK, smsBlockPriceCents, smsPacksFor } from '../services/smsOffers.js';
 import {
   computeMinutesPurchaseCents,
   computeTokensPurchaseCents,
   getPlatformPricing,
 } from '../config/minutesPricing.js';
-import { CREDIT_PACKS_CENTS, CREDIT_STEP_CENTS, MAX_CREDIT_PURCHASE_CENTS, MINUTE_RATE_CENTS, TRAVELER_MINUTE_RATE_CENTS, creditPurchaseMinutes, creditRateOfCompany } from '../services/nomadCredit.js';
+import { CREDIT_PACKS_CENTS, CREDIT_STEP_CENTS, EXPAT_MINUTE_RATE_CENTS, MAX_CREDIT_PURCHASE_CENTS, MINUTE_RATE_CENTS, TRAVELER_MINUTE_RATE_CENTS, creditPurchaseMinutes, creditRateOfCompany } from '../services/nomadCredit.js';
 
 // Le portefeuille (dépôt) reste en EUR : c'est le registre des commissions, pas un achat de produit.
 const WALLET_CURRENCY = 'EUR';
@@ -123,7 +123,9 @@ export const paymentCheckoutController = {
         /** Recharges de minutes : Stripe seulement (décision du 26/11 : pas de PayPal pour les minutes). */
         minutesProviders: ['stripe'],
         offers: {
-          nomad: { includedMinutes: NOMAD_INCLUDED_MINUTES, includedMinutesScope: 'inbound', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES },
+          nomad: { includedMinutes: NOMAD_INCLUDED_MINUTES, includedMinutesScope: 'inbound', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES, sms: false },
+          // EXPAT (16/12/2026) : comme NOMAD (prix lu dans Stripe, palier `nomad_expat`), minute du crédit à 0,15, SMS envoyés et reçus.
+          expat: { tier: EXPAT_TIER, includedMinutes: EXPAT_INCLUDED_MINUTES, includedMinutesScope: 'inbound', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES, sms: true, minuteRateCents: EXPAT_MINUTE_RATE_CENTS },
           traveler: { priceCents: TRAVELER_PRICE_CENTS, prices: TRAVELER_PRICES, days: TRAVELER_DAYS, includedMinutes: TRAVELER_INCLUDED_MINUTES, numberCountries: TRAVELER_NUMBER_COUNTRIES, oneTime: true },
         },
         pricing: {
@@ -132,7 +134,7 @@ export const paymentCheckoutController = {
           minuteBlock: { minutes: MINUTE_BLOCK.minutes, priceCents: blockCentsFor(currency) },
           minutePacks: minutePacksFor(currency),
           // Crédit d'appels NOMAD (10/12/2026) : 0,11 la minute (appel ou partie de SMS), recharges par montant, même chiffre dans les quatre devises.
-          callCredit: { minuteRateCents: MINUTE_RATE_CENTS, travelerMinuteRateCents: TRAVELER_MINUTE_RATE_CENTS, packsCents: CREDIT_PACKS_CENTS, stepCents: CREDIT_STEP_CENTS, maxCents: MAX_CREDIT_PURCHASE_CENTS },
+          callCredit: { minuteRateCents: MINUTE_RATE_CENTS, expatMinuteRateCents: EXPAT_MINUTE_RATE_CENTS, travelerMinuteRateCents: TRAVELER_MINUTE_RATE_CENTS, packsCents: CREDIT_PACKS_CENTS, stepCents: CREDIT_STEP_CENTS, maxCents: MAX_CREDIT_PURCHASE_CENTS },
           minutesCustomRateCents: blockCentsFor(currency) / MINUTE_BLOCK.minutes,
           minutesCustomRateEuros: blockCentsFor(currency) / MINUTE_BLOCK.minutes / 100,
           tokenPacks: pricing.tokenPacks,
@@ -180,14 +182,20 @@ export const paymentCheckoutController = {
         const line = await smsLineOf(companyId);
         if (!purchaseLineId && line?._id) purchaseLineId = String(line._id);
         if (!line || !(await lineHasSms(line))) return res.status(409).json({ error: 'sms_not_available', code: 'SMS_NOT_AVAILABLE', message: 'Les SMS ne sont pas disponibles sur ce numéro. Vos appels, le journal et le répondeur fonctionnent comme d’habitude.' });
-        // NOMAD (10/12/2026) : SMS décomptés du crédit d'appels : plus de pack de SMS (rechargez le crédit).
-        const { isNomadCreditCompany } = await import('../services/nomadCredit.js');
-        if (await isNomadCreditCompany(companyId)) return res.status(409).json({ error: 'sms_in_call_credit', code: 'SMS_IN_CALL_CREDIT', message: 'Vos SMS sont décomptés de votre crédit d’appels : rechargez votre crédit.' });
+        // NOMAD sans SMS (16/12/2026) : 403 SMS_NOT_IN_OFFER. EXPAT et Traveler (10/12/2026) : SMS décomptés du crédit d'appels :
+        // plus de pack de SMS (rechargez le crédit).
+        const { creditTierOfCompany, smsAllowedForTier } = await import('../services/nomadCredit.js');
+        const creditTier = await creditTierOfCompany(companyId);
+        if (!smsAllowedForTier(creditTier)) {
+          const { SMS_MESSAGES, SMS_NOT_IN_OFFER, NOT_IN_OFFER_TEXTS } = await import('../services/smsService.js');
+          return res.status(403).json({ error: 'sms_not_in_offer', code: SMS_NOT_IN_OFFER, message: SMS_MESSAGES[SMS_NOT_IN_OFFER], ...NOT_IN_OFFER_TEXTS });
+        }
+        if (creditTier) return res.status(409).json({ error: 'sms_in_call_credit', code: 'SMS_IN_CALL_CREDIT', message: 'Vos SMS sont décomptés de votre crédit d’appels : rechargez votre crédit.' });
       }
 
       const currency = purpose === 'wallet_deposit' ? WALLET_CURRENCY : await offerPurchaseCurrency(req, companyId, { phoneNumberId: purchaseLineId });
       const credit = purpose === 'minutes_purchase' && creditCents != null;
-      // Prix de la minute du crédit : 0,11 (NOMAD) ou 0,19 (NOMAD Traveler, 10/12/2026).
+      // Prix de la minute du crédit : 0,11 (NOMAD), 0,15 (EXPAT, 16/12/2026) ou 0,19 (NOMAD Traveler, 10/12/2026).
       const creditRate = credit ? await creditRateOfCompany(companyId) : MINUTE_RATE_CENTS;
       const amountCents = await computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency, creditCents: credit ? creditCents : undefined });
       if (amountCents == null || amountCents <= 0) {
