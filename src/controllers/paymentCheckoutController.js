@@ -441,6 +441,64 @@ export const paymentCheckoutController = {
     }
   },
 
+  /**
+   * POST /api/nomad/traveler/data/checkout/init { companyId, destination, dataPack, currency, returnUrl? } — NOMAD Traveler « data seule » :
+   * paiement UNIQUE Stripe du pack data (1 Go 7 j, 3 Go 15 j, 10 Go 30 j) + eSIM 2,50, sans numéro ni vérification d'identité.
+   * Prix fixé par le serveur (destination, pack, devise), jamais par la demande. Confirmation : POST /api/payments/checkout/confirm.
+   */
+  async initTravelerDataCheckout(req, res) {
+    try {
+      const { companyId, destination, dataPack, currency: askedCurrency, returnUrl, apiBaseUrl, uiMode } = req.body || {};
+      const embedded = uiMode === 'embedded';
+      if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) return res.status(400).json({ error: 'Valid companyId is required', code: 'INVALID_COMPANY' });
+      const access = await guardCompanyAccess(req, res, companyId, { ownerOnly: true });
+      if (!access) return;
+      const plus = await import('../services/travelerPlus.js');
+      const price = plus.travelerDataPriceFor(askedCurrency || 'EUR', destination, dataPack ?? 1);
+      if (!price) return res.status(400).json({ error: 'DATA_DESTINATION_NOT_AVAILABLE', code: 'DATA_DESTINATION_NOT_AVAILABLE' });
+      if (!stripeService.isConfigured()) return res.status(503).json({ error: 'Stripe not configured', code: 'STRIPE_UNAVAILABLE' });
+      const dataPlan = { destination: price.destination, pack: price.pack, gb: price.gb, days: price.days };
+      const payment = await CompanyPayment.create({
+        companyId: new mongoose.Types.ObjectId(companyId),
+        purpose: 'traveler_data',
+        provider: 'stripe',
+        amount: price.cents,
+        currency: price.currency,
+        status: 'pending',
+        meta: { userId: String(access.userId), companyId: String(companyId), offer: 'nomad_traveler_data', dataPlan },
+      });
+      const returnBase = stripeReturnBase();
+      const returnTo = sanitizePaymentReturnUrl(returnUrl, `${returnBase}/`);
+      const apiBase = ((apiBaseUrl && String(apiBaseUrl)) || publicApiBase()).replace(/\/$/, '');
+      const successQuery = new URLSearchParams({ paymentId: String(payment._id), flow: 'payment', returnTo, apiBase });
+      try {
+        const session = await stripeService.createOneShotCheckoutSession({
+          amountCents: price.cents,
+          currency: price.currency,
+          productName: `NOMAD Traveler — ${price.gb} Go de data, ${price.days} jours (${price.destination}) + eSIM`,
+          successUrl: `${returnBase}/stripe-return.html?${successQuery.toString()}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: `${returnBase}/stripe-cancel.html?paymentId=${payment._id}&returnTo=${encodeURIComponent(returnTo)}`,
+          clientReferenceId: payment._id,
+          customerId: await findCompanyStripeCustomerId(companyId),
+          locale: stripeLocaleFromRequest(req),
+          metadata: { purpose: 'traveler_data', companyId: String(companyId), paymentId: String(payment._id) },
+          uiMode: embedded ? 'embedded' : null,
+        });
+        payment.providerRef = session.id;
+        payment.checkoutUrl = session.url || null;
+        await payment.save();
+        return res.status(201).json({ success: true, paymentId: payment._id, checkoutUrl: session.url || null, ...(embedded ? { clientSecret: session.client_secret } : {}), amount: price.cents, currency: price.currency, provider: 'stripe' });
+      } catch (stripeErr) {
+        await CompanyPayment.findByIdAndDelete(payment._id);
+        console.error('[nomad-traveler-data] Stripe :', stripeErr.message);
+        return res.status(502).json({ error: 'Stripe checkout creation failed', code: 'STRIPE_CHECKOUT_FAILED' });
+      }
+    } catch (error) {
+      console.error('[nomad-traveler/data/checkout/init]', error?.message || error);
+      return res.status(500).json({ error: 'Failed to initialize checkout' });
+    }
+  },
+
   async confirmCheckout(req, res) {
     try {
       const { paymentId, providerRef } = req.body;
@@ -463,6 +521,10 @@ export const paymentCheckoutController = {
           const np = meta?.numberPurchase;
           if (np?.status) numberPurchase = { status: np.status, ...(np.phoneNumber ? { phoneNumber: np.phoneNumber } : {}) };
           if (meta?.esim?.status) dataEsim = { status: (await import('../services/travelerPlus.js')).publicEsimView(meta.esim)?.status };
+        }
+        if (payment.purpose === 'traveler_data') {
+          const meta = (await CompanyPayment.findById(payment._id).select('meta.esim').lean())?.meta;
+          dataEsim = { status: meta?.esim?.status ? (await import('../services/travelerPlus.js')).publicEsimView(meta.esim)?.status : 'preparing' };
         }
         return res.status(200).json({ success: true, status: payment.status, purpose: payment.purpose, ...(numberPurchase ? { numberPurchase } : {}), ...(dataEsim ? { dataEsim } : {}) });
       };

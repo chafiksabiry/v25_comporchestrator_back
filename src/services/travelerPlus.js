@@ -36,6 +36,17 @@ export function travelerPlusPriceFor(numberCountry, destination, packIndex = 1) 
   return { cents: data + part + ESIM_FEE_CENTS, currency: base.currency, destination: norm(destination), pack: i, gb: DATA_PACKS[i].gb, days: DATA_PACKS[i].days, dataCents: data, esimCents: ESIM_FEE_CENTS };
 }
 
+export const DATA_ONLY_CURRENCIES = Object.freeze(['EUR', 'USD', 'GBP', 'CAD']);
+/** Traveler data seule : data du pack + eSIM 2,50, dans la devise choisie (€, $, £, $ CA). */
+export function travelerDataPriceFor(currency, destination, packIndex = 1) {
+  const cur = norm(currency);
+  const i = packIndexOf(packIndex);
+  if (!DATA_ONLY_CURRENCIES.includes(cur) || i === null) return null;
+  const data = dataPriceCents(cur, destination, i);
+  if (data == null) return null;
+  return { cents: data + ESIM_FEE_CENTS, currency: cur, destination: norm(destination), pack: i, gb: DATA_PACKS[i].gb, days: DATA_PACKS[i].days, dataCents: data, esimCents: ESIM_FEE_CENTS };
+}
+
 /** Forfait eSIM Access du pack choisi pour la destination (ex. MA_3_15). */
 export async function resolveDataPackage(destination, packIndex = 1, { client = createEsimAccessClient() } = {}) {
   const cc = norm(destination);
@@ -122,4 +133,12 @@ export function publicEsimView(esim, plan = null) {
     days: plan?.days ?? pk.days,
     ...(ready ? { activationCode: esim.ac || null, qrCodeUrl: esim.qrCodeUrl || null, iosInstallUrl: esim.ac ? `https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=${encodeURIComponent(esim.ac)}` : null } : {}),
   };
+}
+
+/** Paiement « data seule » confirmé : montant et devise contrôlés contre le prix du pack, puis commande de l'eSIM (une seule fois). */
+export async function fulfillTravelerData(payment, deps = {}) {
+  const plan = payment?.meta?.dataPlan;
+  const expected = plan ? travelerDataPriceFor(payment.currency, plan.destination, plan.pack ?? 1) : null;
+  if (!expected || Number(payment.amount) !== expected.cents || norm(payment.currency) !== expected.currency) throw new Error('TRAVELER_DATA_AMOUNT_MISMATCH');
+  return { esim: await fulfillTravelerPlusData(payment, deps) };
 }

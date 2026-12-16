@@ -5,6 +5,8 @@
  *  (pièces Traveler : passeport, billet, visa, déposés et lus dans la vérification d'identité, /api/identity-verification, 27/11/2026) ;
  *  - GET  /numbers?country=US|CA|GB|FR  titulaire : numéros proposés ;
  *  - POST /checkout/init            titulaire : paiement unique Stripe (confirmation : /api/payments/checkout/confirm) ;
+ *  - POST /data/checkout/init       titulaire : data seule (pack + eSIM), paiement unique Stripe ;
+ *  - GET  /data                     titulaire : eSIM achetées (statut, code d’installation) ;
  *  - POST /admin/:companyId/review  admin HARX (JWT `typeUser === 'admin'`) : approved / rejected.
  */
 import express from 'express';
@@ -65,6 +67,17 @@ router.get('/numbers', authenticate, owner, async (req, res) => {
 });
 
 router.post('/checkout/init', authenticate, (req, res) => paymentCheckoutController.initTravelerCheckout(req, res));
+
+// Traveler data seule (16/12/2026) : paiement du pack data + eSIM, et liste des eSIM du titulaire (statut, code d'installation).
+router.post('/data/checkout/init', authenticate, (req, res) => paymentCheckoutController.initTravelerDataCheckout(req, res));
+router.get('/data', authenticate, owner, async (req, res) => {
+  try {
+    const rows = await CompanyPayment.find({ companyId: req.travelerCompanyId, purpose: { $in: ['traveler_data', TRAVELER_PURPOSE] }, status: 'succeeded', 'meta.dataPlan': { $exists: true } })
+      .sort({ createdAt: -1 }).limit(10).select('createdAt meta.dataPlan meta.esim').lean();
+    res.set('Cache-Control', 'no-store');
+    return res.json({ esims: rows.map((r) => ({ id: String(r._id), boughtAt: r.createdAt, ...(publicEsimView(r.meta.esim, r.meta.dataPlan) || { status: 'preparing', destination: r.meta.dataPlan.destination, gb: r.meta.dataPlan.gb, days: r.meta.dataPlan.days }) })) });
+  } catch (e) { return sendError(res, e); }
+});
 
 router.post('/admin/:companyId/review', express.json({ limit: '10kb' }), async (req, res) => {
   const admin = adminFromToken(req);
