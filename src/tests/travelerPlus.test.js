@@ -1,6 +1,6 @@
 // Run: node --test src/tests/travelerPlus.test.js
-// NOMAD Traveler+ (15/12/2026) : prix par zone de destination, signature eSIM Access, commande de l'eSIM après paiement
-// (une seule fois, coupée sans ESIM_ORDERS_ENABLED, plafond de coût par zone), vue client sans coût d'achat. Aucun appel réseau.
+// NOMAD Traveler+ (16/12/2026) : prix par destination et par pack data, signature eSIM Access, commande de l'eSIM après paiement
+// (une seule fois, coupée sans ESIM_ORDERS_ENABLED, plafond de coût par forfait), vue client sans coût d'achat. Aucun appel réseau.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'crypto';
@@ -24,25 +24,28 @@ function memoryPayments(doc) {
     findById() { return { lean: async () => store.doc }; },
   };
 }
-const payment = (dest = 'MA') => ({ _id: 'p1', meta: { dataPlan: { destination: dest, zone: plus.dataZoneOf(dest), gb: 3, days: 30 } } });
+const payment = (dest = 'MA', pack = 1) => ({ _id: 'p1', meta: { dataPlan: { destination: dest, pack, gb: plus.DATA_PACKS[pack].gb, days: plus.DATA_PACKS[pack].days } } });
 const fakeClient = (over = {}) => {
   const calls = [];
   return {
     calls,
-    packages: async (cc) => { calls.push(['packages', cc]); return [{ slug: `${cc}_3_30`, packageCode: 'PK3', price: 33400, duration: 30 }, { slug: `${cc}_1_7`, packageCode: 'PK1', price: 11900 }]; },
+    packages: async (cc) => { calls.push(['packages', cc]); return [{ slug: `${cc}_3_15`, packageCode: 'PK3', price: 31900, duration: 15 }, { slug: `${cc}_1_7`, packageCode: 'PK1', price: 11000 }]; },
     order: async (o) => { calls.push(['order', o]); return { orderNo: 'B1' }; },
     query: async () => [{ iccid: '8901', esimTranNo: 'T1', ac: 'LPA:1$smdp.example$ABC', qrCodeUrl: 'https://q/x.png' }],
     ...over,
   };
 };
 
-test('prix Traveler+ : zone de la destination, devise du numéro', () => {
-  assert.deepEqual(plus.travelerPlusPriceFor('FR', 'MA'), { cents: 1499, currency: 'EUR', zone: 1, destination: 'MA' });
-  assert.equal(plus.travelerPlusPriceFor('GB', 'SN').cents, 2199);
-  assert.equal(plus.travelerPlusPriceFor('US', 'NG').cents, 2999);
-  assert.equal(plus.travelerPlusPriceFor('CA', 'JM').cents, 6999);
-  assert.equal(plus.travelerPlusPriceFor('FR', 'AO'), null, 'destination hors grille : pas de vente');
-  assert.equal(plus.travelerPlusPriceFor('DE', 'MA'), null, 'numéro hors Traveler');
+test('prix Traveler+ : data du pays de destination (formule) + part numéro + eSIM 2,50, devise du numéro', () => {
+  // Émirats, 3 Go 15 j : data 7,99 € + 5 € + 2,50 € = 15,49 €.
+  assert.deepEqual(plus.travelerPlusPriceFor('FR', 'AE', 1), { cents: 1549, currency: 'EUR', destination: 'AE', pack: 1, gb: 3, days: 15, dataCents: 799, esimCents: 250 });
+  assert.equal(plus.dataPriceCents('EUR', 'AE', 0), 399);
+  assert.equal(plus.dataPriceCents('EUR', 'AE', 2), 1899);
+  assert.equal(plus.travelerPlusPriceFor('GB', 'AE', 1).cents, 799 + 700 + 250);
+  assert.equal(plus.travelerPlusPriceFor('FR', 'MA').pack, 1, 'pack par défaut : 3 Go');
+  assert.equal(plus.travelerPlusPriceFor('FR', 'AE', 3), null, 'pack inconnu');
+  assert.equal(plus.travelerPlusPriceFor('FR', 'ZZ', 1), null, 'destination inconnue');
+  assert.equal(plus.travelerPlusPriceFor('DE', 'MA', 1), null, 'numéro hors Traveler');
 });
 
 test('signature eSIM Access : HMAC-SHA256 avec la SecretKey sur timestamp + requestId + accessCode + corps', () => {
@@ -68,22 +71,22 @@ test('commandes coupées : eSIM à commander, aucun appel à eSIM Access', async
   assert.equal(client.calls.length, 0);
 });
 
-test('commande : forfait 3 Go 30 jours, une seule fois, code d’installation enregistré', async () => {
+test('commande : forfait 3 Go 15 jours, une seule fois, code d’installation enregistré', async () => {
   const CompanyPayment = memoryPayments(payment());
   const client = fakeClient();
   const deps = { CompanyPayment, client, ordersEnabled: true, sleep: async () => {}, pollMs: 0 };
   const r = await plus.fulfillTravelerPlusData(payment(), deps);
   assert.equal(r.status, 'ready');
   assert.equal(r.ac, 'LPA:1$smdp.example$ABC');
-  assert.deepEqual(client.calls.find((c) => c[0] === 'order')[1], { transactionId: 'harx_tp_p1', packageCode: 'PK3', priceUnits: 33400 });
+  assert.deepEqual(client.calls.find((c) => c[0] === 'order')[1], { transactionId: 'harx_tp_p1', packageCode: 'PK3', priceUnits: 31900 });
   const again = await plus.fulfillTravelerPlusData(payment(), deps);
   assert.equal(again.status, 'ready');
   assert.equal(client.calls.filter((c) => c[0] === 'order').length, 1, 'jamais deux commandes pour un paiement');
 });
 
-test('coût d’achat au-dessus du plafond de la zone : pas de commande', async () => {
+test('coût d’achat au-dessus du plafond du forfait : pas de commande', async () => {
   const CompanyPayment = memoryPayments(payment('MA'));
-  const client = fakeClient({ packages: async (cc) => [{ slug: `${cc}_3_30`, packageCode: 'PK3', price: 90000 }] });
+  const client = fakeClient({ packages: async (cc) => [{ slug: `${cc}_3_15`, packageCode: 'PK3', price: 90000 }] });
   const r = await plus.fulfillTravelerPlusData(payment('MA'), { CompanyPayment, client, ordersEnabled: true, sleep: async () => {} });
   assert.equal(r.status, 'failed');
   assert.equal(r.code, 'DATA_COST_ABOVE_LIMIT');

@@ -251,9 +251,9 @@ export async function fulfillTravelerPurchase(payment, deps = {}) {
   if (!userId) throw new Error('Traveler payment without userId');
   // Montant et devise contrôlés contre le prix du pays du numéro (Canada 14,99 $ CA, autres 9,99) : jamais un autre montant.
   const numberCountry = payment.meta?.chosenNumber?.country || travelerNumberCountry(payment.meta?.chosenNumber?.phoneNumber);
-  // Traveler+ (15/12/2026) : prix de la zone de la destination data enregistrée sur le paiement.
+  // Traveler+ (16/12/2026) : prix de la destination et du pack data enregistrés sur le paiement.
   const plusModule = payment.meta?.dataPlan ? await import('./travelerPlus.js') : null;
-  const expected = plusModule ? plusModule.travelerPlusPriceFor(numberCountry, payment.meta.dataPlan.destination) : travelerPriceFor(numberCountry);
+  const expected = plusModule ? plusModule.travelerPlusPriceFor(numberCountry, payment.meta.dataPlan.destination, payment.meta.dataPlan.pack ?? 1) : travelerPriceFor(numberCountry);
   if (!expected || Number(payment.amount) !== expected.cents || String(payment.currency || '').toUpperCase() !== expected.currency) throw new Error('TRAVELER_AMOUNT_MISMATCH');
   const plan = await (deps.ensurePlan || ensureTravelerPlan)();
   const { Subscription } = await import('../models/Subscription.js');

@@ -1,45 +1,57 @@
 /**
- * NOMAD Traveler+ (15/12/2026) : Traveler + 3 Go de data (eSIM eSIM Access) dans le pays de destination du voyage.
- * Prix par zone de destination et par devise du numéro (grille du 15/12, prix NON validés par le fondateur).
+ * NOMAD Traveler+ (16/12/2026) : data (eSIM eSIM Access) dans le pays de destination + numéro du pays choisi par le client.
+ * Prix : data du pack (formule 1,3 × (achat + Stripe) + TVA, arrondi .99) + part numéro + eSIM 2,50. Prix NON validés par le fondateur.
  * La commande d'eSIM ne part que si ESIM_ORDERS_ENABLED=true (chaque commande est débitée sur le solde eSIM Access).
  */
-import { DATA_ZONE_OF } from './travelerPlusZones.js';
 import { travelerPriceFor } from './nomadOffers.js';
 import { createEsimAccessClient, EsimAccessError } from './esimAccess.js';
+import { DATA_PRICES, COST_USD } from './travelerDataPrices.js';
 
-export const TRAVELER_PLUS_DATA_GB = 3;
-export const TRAVELER_PLUS_DATA_DAYS = 30;
 const TAG = '[traveler-plus]';
+/** Packs data (16/12/2026) : 1 Go 7 jours, 3 Go 15 jours, 10 Go 30 jours. */
+export const DATA_PACKS = Object.freeze([{ gb: 1, days: 7 }, { gb: 3, days: 15 }, { gb: 10, days: 30 }]);
+export const ESIM_FEE_CENTS = 250;
+/** Part numéro de Traveler+ (numéro, 10 minutes, IA), par devise du numéro. */
+export const NUMBER_PART_CENTS = Object.freeze({ EUR: 500, USD: 500, GBP: 700, CAD: 700 });
+/** Achat accepté jusqu'à + 10 % du prix d'achat de la grille : au-delà, pas de commande (marge protégée). */
+const COST_TOLERANCE = 1.1;
 
-/** Prix TTC (centimes) par devise du numéro, zones 1 à 4. */
-export const TRAVELER_PLUS_PRICES = Object.freeze({
-  EUR: [1499, 1999, 2999, 4999],
-  GBP: [1699, 2199, 3199, 4999],
-  USD: [1499, 1999, 2999, 4999],
-  CAD: [1999, 2799, 4199, 6999],
-});
-/** Achat maximal accepté pour le 3 Go par zone (USD) : pire cas de la grille + 10 %. Au-delà, pas de commande (marge protégée). */
-export const MAX_DATA_COST_USD = Object.freeze([4.55, 7.02, 12.62, 22.0]);
+const norm = (cc) => String(cc || '').trim().toUpperCase();
+const packIndexOf = (i) => (Number.isInteger(Number(i)) && Number(i) >= 0 && Number(i) < DATA_PACKS.length ? Number(i) : null);
 
-export const dataZoneOf = (destination) => DATA_ZONE_OF[String(destination || '').trim().toUpperCase()] || null;
+export function dataPriceCents(currency, destination, packIndex) {
+  const i = packIndexOf(packIndex);
+  const v = DATA_PRICES[norm(destination)]?.[norm(currency)]?.[i ?? -1];
+  return i === null || v == null ? null : v;
+}
 
-export function travelerPlusPriceFor(numberCountry, destination) {
+/** Traveler+ : data du pack choisi + part numéro + eSIM, dans la devise du pays du numéro. */
+export function travelerPlusPriceFor(numberCountry, destination, packIndex = 1) {
   const base = travelerPriceFor(numberCountry);
-  const zone = dataZoneOf(destination);
-  const row = base ? TRAVELER_PLUS_PRICES[base.currency] : null;
-  if (!base || !zone || !row) return null;
-  return { cents: row[zone - 1], currency: base.currency, zone, destination: String(destination).trim().toUpperCase() };
+  const i = packIndexOf(packIndex);
+  if (!base || i === null) return null;
+  const data = dataPriceCents(base.currency, destination, i);
+  const part = NUMBER_PART_CENTS[base.currency];
+  if (data == null || part == null) return null;
+  return { cents: data + part + ESIM_FEE_CENTS, currency: base.currency, destination: norm(destination), pack: i, gb: DATA_PACKS[i].gb, days: DATA_PACKS[i].days, dataCents: data, esimCents: ESIM_FEE_CENTS };
 }
 
-/** Forfait 3 Go de la destination : 30 jours, sinon 15 jours. */
-export async function resolveDataPackage(destination, { client = createEsimAccessClient() } = {}) {
-  const cc = String(destination || '').trim().toUpperCase();
+/** Forfait eSIM Access du pack choisi pour la destination (ex. MA_3_15). */
+export async function resolveDataPackage(destination, packIndex = 1, { client = createEsimAccessClient() } = {}) {
+  const cc = norm(destination);
+  const i = packIndexOf(packIndex);
+  if (i === null) return null;
   const list = await client.packages(cc);
-  const bySlug = (s) => list.find((p) => String(p.slug || '') === s);
-  const pkg = bySlug(`${cc}_${TRAVELER_PLUS_DATA_GB}_30`) || bySlug(`${cc}_${TRAVELER_PLUS_DATA_GB}_15`);
+  const slug = `${cc}_${DATA_PACKS[i].gb}_${DATA_PACKS[i].days}`;
+  const pkg = list.find((p) => String(p.slug || '') === slug);
   if (!pkg) return null;
-  return { packageCode: String(pkg.packageCode), slug: String(pkg.slug), priceUnits: Number(pkg.price), priceUsd: Number(pkg.price) / 10000, durationDays: Number(pkg.duration || 0) };
+  return { packageCode: String(pkg.packageCode), slug, priceUnits: Number(pkg.price), priceUsd: Number(pkg.price) / 10000, durationDays: Number(pkg.duration || 0) };
 }
+
+export const maxDataCostUsd = (destination, packIndex) => {
+  const c = COST_USD[norm(destination)]?.[packIndexOf(packIndex) ?? -1];
+  return c == null ? null : Math.round(c * COST_TOLERANCE * 100) / 100;
+};
 
 const ordersEnabled = (env = process.env) => String(env.ESIM_ORDERS_ENABLED || '').toLowerCase() === 'true';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -69,11 +81,12 @@ export async function fulfillTravelerPlusData(payment, deps = {}) {
   }
   const client = deps.client || createEsimAccessClient();
   try {
-    const pkg = await resolveDataPackage(plan.destination, { client });
+    const pack = plan.pack ?? 1;
+    const pkg = await resolveDataPackage(plan.destination, pack, { client });
     if (!pkg) return save({ status: 'failed', code: 'DATA_PACKAGE_NOT_FOUND' });
-    const zone = dataZoneOf(plan.destination);
-    if (!zone || pkg.priceUsd > MAX_DATA_COST_USD[zone - 1]) {
-      console.warn(`${TAG} paiement ${payment._id} : coût ${pkg.priceUsd} $ au-dessus du plafond de la zone ${zone}`);
+    const max = maxDataCostUsd(plan.destination, pack);
+    if (max == null || pkg.priceUsd > max) {
+      console.warn(`${TAG} paiement ${payment._id} : coût ${pkg.priceUsd} $ au-dessus du plafond ${max} $`);
       return save({ status: 'failed', code: 'DATA_COST_ABOVE_LIMIT', packageCode: pkg.packageCode, costUsd: pkg.priceUsd });
     }
     const order = await client.order({ transactionId: `harx_tp_${payment._id}`, packageCode: pkg.packageCode, priceUnits: pkg.priceUnits });
@@ -98,14 +111,15 @@ export async function fulfillTravelerPlusData(payment, deps = {}) {
 }
 
 /** Vue client de l'eSIM : jamais le coût d'achat ni les références internes. */
-export function publicEsimView(esim) {
+export function publicEsimView(esim, plan = null) {
   if (!esim?.status) return null;
+  const pk = DATA_PACKS[plan?.pack ?? 1] || DATA_PACKS[1];
   const ready = esim.status === 'ready';
   return {
     status: esim.status === 'ordering' || esim.status === 'ordered' || esim.status === 'waiting_activation' ? 'preparing' : esim.status,
     destination: esim.destination || null,
-    gb: TRAVELER_PLUS_DATA_GB,
-    days: TRAVELER_PLUS_DATA_DAYS,
+    gb: plan?.gb ?? pk.gb,
+    days: plan?.days ?? pk.days,
     ...(ready ? { activationCode: esim.ac || null, qrCodeUrl: esim.qrCodeUrl || null, iosInstallUrl: esim.ac ? `https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=${encodeURIComponent(esim.ac)}` : null } : {}),
   };
 }
