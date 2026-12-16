@@ -153,10 +153,12 @@ export const SPOKEN_REFUSALS = Object.freeze({
 const SPOKEN_VOICES = Object.freeze({ en: ['en-US', 'Polly.Joanna'], fr: ['fr-FR', 'Polly.Lea'], es: ['es-ES', 'Polly.Lucia'] });
 
 /** Texte unique (par langue) du refus « solde insuffisant pour un appel international : 1 minute = N crédits », pour TOUS les canaux. */
-export const internationalInsufficientText = (lang, credits) => {
+/** Crédit d'appels (NOMAD, EXPAT, Traveler) : indiqué par `callCredit` ; inconnu (null) : déduit d'un facteur non entier, comme avant. */
+export const isCallCreditFactor = (credits, callCredit = null) => (callCredit == null ? credits != null && !Number.isInteger(Number(credits)) : Boolean(callCredit));
+export const internationalInsufficientText = (lang, credits, callCredit = null) => {
   const t = SPOKEN_REFUSALS[lang] || SPOKEN_REFUSALS.en;
-  // NOMAD (crédit d'appels) : facteur non entier (prix de la grille / 0,11) : pas de « N crédits », message du crédit d'appels.
-  if (credits != null && !Number.isInteger(Number(credits))) return t.insufficient_call_credit_destination;
+  // Crédit d'appels : pas de « N crédits » (EXPAT peut avoir un facteur entier, ex. 3,00 / 0,15 = 20), message du crédit d'appels.
+  if (isCallCreditFactor(credits, callCredit)) return t.insufficient_call_credit_destination;
   return t.insufficient_minutes_international.replace('{credits}', String(credits ?? ''));
 };
 
@@ -178,7 +180,7 @@ export function spokenRefusal(key, language = 'en', params = {}) {
  * Décision de numérotation, sans accès réseau : renvoie la consigne TwiML à donner à Twilio.
  * `line` est la ligne Twilio de l'entreprise utilisée comme numéro appelant ; `minutes` le solde de minutes.
  */
-export function decideOutboundCall({ to, line, subscribed, minutes, recording = null, action = null, creditFactor = 1, coveredSeconds = null }) {
+export function decideOutboundCall({ to, line, subscribed, minutes, recording = null, action = null, creditFactor = 1, coveredSeconds = null, callCredit = null }) {
   if (!to) return { ok: false, message: 'Numéro non autorisé.', key: 'number_not_allowed' };
   if (!subscribed) return { ok: false, message: 'Aucun abonnement actif.', key: 'no_subscription' };
   if (!line) return { ok: false, message: 'Aucune ligne disponible pour appeler.', key: 'no_line' };
@@ -189,7 +191,7 @@ export function decideOutboundCall({ to, line, subscribed, minutes, recording = 
   if (!maxSeconds) {
     // Appel international à N crédits la minute : le solde ne couvre pas une minute internationale (message clair avec N).
     return creditFactor > 1
-      ? { ok: false, message: internationalInsufficientText('fr', creditFactor), key: Number.isInteger(creditFactor) ? 'insufficient_minutes_international' : 'insufficient_call_credit_destination', creditFactor }
+      ? { ok: false, message: internationalInsufficientText('fr', creditFactor, callCredit), key: isCallCreditFactor(creditFactor, callCredit) ? 'insufficient_call_credit_destination' : 'insufficient_minutes_international', creditFactor }
       : { ok: false, message: 'Solde de minutes insuffisant.', key: 'insufficient_minutes' };
   }
   // B.1 : `coveredSeconds` = part du solde RÉSERVÉE pour cet appel (startGraceCall) ; 0 : tout est déjà réservé par les appels en cours,

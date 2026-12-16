@@ -246,7 +246,7 @@ export async function outboundCreditDecision({ companyId, limits, to, lineNumber
       const line = toStrictE164(lineNumber);
       const d = nomadCallDetail({ direction: 'outbound', to, from: line }, line || (await country(companyId)), intlBaseOf(credit));
       // coefficient > 1 : la décision est tracée (le débit la relit) ; 1 : rien à tracer.
-      return { factor: d.factor, zone: d.zone || '', line: line || '', coefficient: d.factor };
+      return { factor: d.factor, zone: d.zone || '', line: line || '', coefficient: d.factor, callCredit: true };
     }
   } catch (error) {
     console.warn('[credits] crédit NOMAD illisible, 1 minute par minute :', error?.message || error);
@@ -273,11 +273,11 @@ export async function outboundCreditFactor(options) {
 }
 
 /** Messages du refus « solde insuffisant pour un appel international : 1 minute = N crédits » : un seul texte par langue, tous canaux. */
-export function insufficientInternationalMessages(credits) {
+export function insufficientInternationalMessages(credits, callCredit = null) {
   return {
-    message: internationalInsufficientText('en', credits),
-    messageFr: internationalInsufficientText('fr', credits),
-    messageEs: internationalInsufficientText('es', credits),
+    message: internationalInsufficientText('en', credits, callCredit),
+    messageFr: internationalInsufficientText('fr', credits, callCredit),
+    messageEs: internationalInsufficientText('es', credits, callCredit),
   };
 }
 
