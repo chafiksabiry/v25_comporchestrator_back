@@ -100,3 +100,15 @@ test('vue client : lien d’installation iPhone, jamais le coût ni les référe
   assert.equal(v.orderNo, undefined);
   assert.equal(plus.publicEsimView({ status: 'waiting_activation', destination: 'MA' }).status, 'preparing');
 });
+
+test('data seule : prix du pack + eSIM 2,50 dans la devise choisie, montant contrôlé avant commande', async () => {
+  assert.deepEqual(plus.travelerDataPriceFor('EUR', 'AE', 1), { cents: 799 + 250, currency: 'EUR', destination: 'AE', pack: 1, gb: 3, days: 15, dataCents: 799, esimCents: 250 });
+  assert.equal(plus.travelerDataPriceFor('USD', 'AE', 0).cents, plus.dataPriceCents('USD', 'AE', 0) + 250);
+  assert.equal(plus.travelerDataPriceFor('MAD', 'AE', 1), null, 'devise hors offre');
+  assert.equal(plus.travelerDataPriceFor('EUR', 'ZZ', 1), null, 'destination inconnue');
+  const pay = { _id: 'd1', amount: 1049, currency: 'eur', meta: { dataPlan: { destination: 'AE', pack: 1, gb: 3, days: 15 } } };
+  const CompanyPayment = memoryPayments(pay);
+  const r = await plus.fulfillTravelerData(pay, { CompanyPayment, ordersEnabled: false });
+  assert.equal(r.esim.status, 'waiting_activation');
+  await assert.rejects(plus.fulfillTravelerData({ ...pay, amount: 100 }, { CompanyPayment: memoryPayments(pay), ordersEnabled: false }), /TRAVELER_DATA_AMOUNT_MISMATCH/);
+});
