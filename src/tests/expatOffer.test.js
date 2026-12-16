@@ -168,3 +168,17 @@ test('NOMAD Traveler : SMS inchangés (envoi 1 minute Traveler par partie)', asy
   const out = await S.sendSms({ companyId: C1, to: '+33612345678', body: 'Bonjour' }, depsOf(db, 'nomad_traveler'));
   assert.deepEqual([out.message.charged, db.wallet.minutes], [1, 2]);
 });
+
+test('EXPAT : facteur entier (3,00 / 0,15 = 20) : message du crédit d\'appels, jamais « 20 crédits »', async () => {
+  const { internationalInsufficientText, decideOutboundCall } = await import('../services/browserOutbound.js');
+  const { insufficientInternationalMessages } = await import('../services/creditCoefficient.js');
+  const credit = internationalInsufficientText('fr', 20, true);
+  assert.equal(credit, internationalInsufficientText('fr', 18.1818));
+  assert.ok(!credit.includes('20'));
+  assert.equal(insufficientInternationalMessages(20, true).messageFr, credit);
+  const d = decideOutboundCall({ to: '+212600000000', line: { phoneNumber: '+33612345678' }, subscribed: true, minutes: 5, creditFactor: 20, callCredit: true });
+  assert.equal(d.ok, false);
+  assert.equal(d.key, 'insufficient_call_credit_destination');
+  // Hors crédit d'appels (coefficient entier d'une offre entreprise) : inchangé, « N crédits ».
+  assert.ok(internationalInsufficientText('fr', 20).includes('20'));
+});

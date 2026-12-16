@@ -53,6 +53,11 @@ const deps = {
     try { limits = await loadCompanyPlanLimits(companyId); } catch { limits = null; }
     return outboundCreditFactor({ companyId, limits, to, lineNumber });
   },
+  /** Crédit d'appels (NOMAD, EXPAT, Traveler) : message de solde sans « N crédits ». */
+  callCredit: async (companyId) => {
+    const { creditTierOfCompany } = await import('../services/nomadCredit.js');
+    try { return Boolean(await creditTierOfCompany(companyId)); } catch { return null; }
+  },
   now: () => Date.now(),
   /** La ligne appelante d'un appel sortant appartient-elle à la société ? */
   lineOfCompany: async (companyId, phoneNumber) => Boolean(phoneNumber && await PhoneNumber.exists({ companyId, phoneNumber, status: 'active' })),
@@ -209,7 +214,7 @@ export const callTransferController = {
         const balance = await deps.minutes(access.companyId);
         maxSeconds = maxSecondsForBalance(Number.isFinite(Number(balance)) ? Number(balance) - inProgress : balance, { creditFactor: creditFactor + prospectFactor });
         if (!maxSeconds && creditFactor > 1) {
-          const m = insufficientInternationalMessages(creditFactor);
+          const m = insufficientInternationalMessages(creditFactor, deps.callCredit ? await deps.callCredit(access.companyId) : null);
           return fail(res, 402, m.messageFr, { code: 'no_minutes', creditsPerMinute: creditFactor, messageEn: m.message, messageEs: m.messageEs });
         }
         if (!maxSeconds) return fail(res, 402, 'Solde de minutes insuffisant pour passer cet appel : proposez à l’appelant de laisser un message.', { code: 'no_minutes' });
