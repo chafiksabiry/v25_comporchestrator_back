@@ -27,7 +27,7 @@ import { planCreditCharging } from '../services/creditCoefficient.js';
 import { guardCompanyAccess } from '../middleware/companyGuard.js';
 import { guardAgentSelf } from '../middleware/agentGuard.js';
 import { debitMinutesClamped, releaseForChargedKeys } from '../services/minutesGrace.js';
-import { isInboundCall } from '../services/nomadCredit.js';
+import { creditTierOfCompany, includedCoversCall } from '../services/nomadCredit.js';
 
 const OWNER_ONLY = { ownerOnly: true };
 const OWN_COMPANY_OWNER = { ownerOnly: true, ownCompany: true };
@@ -908,7 +908,9 @@ export async function chargeCallMinutes(companyId, call) {
   // B.1 : débit atomique et idempotent (chargedCallSids), borné par le solde : jamais sous zéro, la grâce n'est pas facturée.
   const durationMinutes = Math.ceil(durationSeconds / 60);
   // NOMAD (10/12/2026) : un appel reçu est d'abord pris sur les minutes reçues incluses du mois.
-  const done = await debitMinutesClamped({ companyId, keys: [callKey], cost: durationMinutes, seconds: durationSeconds, included: isInboundCall(call) ? durationMinutes : 0 });
+  // EXPAT : les appels émis (1 crédit la minute) aussi.
+  const tier = await creditTierOfCompany(companyId);
+  const done = await debitMinutesClamped({ companyId, keys: [callKey], cost: durationMinutes, seconds: durationSeconds, included: includedCoversCall(tier, call, 1) ? durationMinutes : 0 });
   // B.1 : la réservation de l'appel est rendue au moment de son débit (idempotent).
   if (done?.wallet) await releaseForChargedKeys([callKey]);
   return Boolean(done?.wallet);
@@ -950,6 +952,7 @@ export async function syncMinutesFromCalls(companyId) {
     // Trace du webhook d'abord (même zone que le plafond), sinon reclassement ; forfait ou lignes illisibles : 1 crédit la minute (comme avant, jamais de report).
     const pending = calls.filter((c) => !alreadyCharged.has(String(c.sid || c._id || '')));
     const charging = pending.length ? await planCreditCharging({ companyId, calls: pending }) : { factorOf: () => 1 };
+    const tier = pending.length ? await creditTierOfCompany(companyId) : null;
 
     // Billing rule: each call is billed at the ceiling of its duration in
     // minutes (10s → 1 min, 1m02s → 2 min). We aggregate the per-call ceiling
@@ -968,9 +971,10 @@ export async function syncMinutesFromCalls(companyId) {
       if (secs <= 0) continue;
       addedSeconds += secs;
       // Minute entamée arrondie à la minute supérieure, PUIS multipliée par les crédits de la zone (1 ou N).
-      const cost = Math.ceil(secs / 60) * charging.factorOf(c);
+      const factor = charging.factorOf(c);
+      const cost = Math.ceil(secs / 60) * factor;
       addedMinutes += cost;
-      if (isInboundCall(c)) inboundMinutes += cost;
+      if (includedCoversCall(tier, c, factor)) inboundMinutes += cost;
       newKeys.push(key);
     }
 

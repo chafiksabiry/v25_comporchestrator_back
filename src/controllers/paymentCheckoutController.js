@@ -125,7 +125,7 @@ export const paymentCheckoutController = {
         offers: {
           nomad: { includedMinutes: NOMAD_INCLUDED_MINUTES, includedMinutesScope: 'inbound', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES, sms: false },
           // EXPAT (16/12/2026) : comme NOMAD (prix lu dans Stripe, palier `nomad_expat`), minute du crédit à 0,15, SMS envoyés et reçus.
-          expat: { tier: EXPAT_TIER, includedMinutes: EXPAT_INCLUDED_MINUTES, includedMinutesScope: 'inbound', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES, sms: true, minuteRateCents: EXPAT_MINUTE_RATE_CENTS },
+          expat: { tier: EXPAT_TIER, includedMinutes: EXPAT_INCLUDED_MINUTES, includedMinutesScope: 'all', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES, sms: true, minuteRateCents: EXPAT_MINUTE_RATE_CENTS },
           traveler: { priceCents: TRAVELER_PRICE_CENTS, prices: TRAVELER_PRICES, days: TRAVELER_DAYS, includedMinutes: TRAVELER_INCLUDED_MINUTES, numberCountries: TRAVELER_NUMBER_COUNTRIES, oneTime: true },
         },
         pricing: {

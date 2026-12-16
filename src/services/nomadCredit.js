@@ -81,3 +81,9 @@ export const creditRateOfCompany = async (companyId, deps = {}) => minuteRateFor
 
 /** Appel reçu ? (direction Twilio « inbound », ou chemin de l'échéance « inbound »). */
 export const isInboundCall = (c) => /^inbound/i.test(String(c?.direction || c?.path || ''));
+
+/**
+ * Minutes incluses du mois : NOMAD et Traveler, appels REÇUS seulement ; EXPAT (fondateur, 16/12/2026), 60 minutes d'appels ÉMIS et reçus.
+ * Un appel émis vers une destination à plusieurs crédits la minute (international hors grille de base) reste payé sur le crédit.
+ */
+export const includedCoversCall = (tier, call, factor = 1) => isInboundCall(call) || (tier === EXPAT_CREDIT_TIER && Number(factor) === 1);

@@ -36,10 +36,10 @@ test('EXPAT : palier nomad_expat reconnu comme NOMAD (abonnement, 1 ligne, 15 mi
   assert.equal(T.isNomadSubscriptionTier('nomad_solo'), true);
   assert.equal(T.isNomadSubscriptionTier('nomad_traveler'), false, 'Traveler : paiement unique, pas un abonnement');
   assert.equal(T.CALLCENTER_TIER_LINES.nomad_expat, 1);
-  assert.equal(T.INCLUDED_MINUTES_BY_TIER.nomad_expat, 15);
+  assert.equal(T.INCLUDED_MINUTES_BY_TIER.nomad_expat, 60);
   assert.equal(O.EXPAT_TIER, 'nomad_expat');
-  assert.equal(O.EXPAT_INCLUDED_MINUTES, 15);
-  assert.equal(O.includedMinutesForTier('nomad_expat'), 15);
+  assert.equal(O.EXPAT_INCLUDED_MINUTES, 60);
+  assert.equal(O.includedMinutesForTier('nomad_expat'), 60);
   assert.equal(C.isInboundOnlyIncludedTier('nomad_expat'), true, 'minutes incluses pour les appels REÇUS seulement, comme NOMAD');
   assert.equal(isNomadSubscription({ planId: { metadata: { callcenter_tier: 'nomad_expat' } } }), true, 'même cycle de vie du numéro');
   assert.equal(offerKind({ product: 'callcenter', callcenterTier: 'nomad_expat' }), 'nomad');
@@ -181,4 +181,17 @@ test('EXPAT : facteur entier (3,00 / 0,15 = 20) : message du crédit d\'appels, 
   assert.equal(d.key, 'insufficient_call_credit_destination');
   // Hors crédit d'appels (coefficient entier d'une offre entreprise) : inchangé, « N crédits ».
   assert.ok(internationalInsufficientText('fr', 20).includes('20'));
+});
+
+test('EXPAT : 60 minutes incluses pour les appels émis ET reçus ; NOMAD et Traveler : reçus seulement ; international à N crédits : jamais inclus', async () => {
+  const { includedCoversCall } = await import('../services/nomadCredit.js');
+  const out = { direction: 'outbound-dial', to: '+33612345678' };
+  const inb = { direction: 'inbound', to: '+33612345678' };
+  assert.equal(includedCoversCall('nomad_expat', out, 1), true);
+  assert.equal(includedCoversCall('nomad_expat', inb, 1), true);
+  assert.equal(includedCoversCall('nomad_expat', out, 13.3333), false);
+  assert.equal(includedCoversCall('nomad_solo', out, 1), false);
+  assert.equal(includedCoversCall('nomad_solo', inb, 1), true);
+  assert.equal(includedCoversCall('nomad_traveler', out, 1), false);
+  assert.equal(includedCoversCall(null, out, 1), false);
 });
