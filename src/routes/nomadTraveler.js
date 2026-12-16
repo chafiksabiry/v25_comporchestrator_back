@@ -6,7 +6,8 @@
  *  - GET  /numbers?country=US|CA|GB|FR  titulaire : numéros proposés ;
  *  - POST /checkout/init            titulaire : paiement unique Stripe (confirmation : /api/payments/checkout/confirm) ;
  *  - POST /data/checkout/init       titulaire : data seule (pack + eSIM), paiement unique Stripe ;
- *  - GET  /data                     titulaire : eSIM achetées (statut, code d’installation) ;
+ *  - GET  /data                     titulaire : eSIM achetées (statut, code d’installation, dernier envoi à un proche) ;
+ *  - POST /data/:id/send            titulaire : envoi de l'eSIM à un proche (nom + e-mail ou mobile) ;
  *  - POST /admin/:companyId/review  admin HARX (JWT `typeUser === 'admin'`) : approved / rejected.
  */
 import express from 'express';
@@ -20,9 +21,11 @@ import {
 import { TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, OFFER_CURRENCIES } from '../services/nomadOffers.js';
 import CompanyPayment from '../models/CompanyPayment.js';
 import { DATA_PRICES } from '../services/travelerDataPrices.js';
+import { sendTravelerEsim, EsimSendError } from '../services/travelerEsimSend.js';
 import { DATA_PACKS, ESIM_FEE_CENTS, ESIM_FEE_BY_CURRENCY, NUMBER_PART_CENTS, publicEsimView } from '../services/travelerPlus.js';
 
 const router = express.Router();
+const lastSend = (list) => { const l = Array.isArray(list) && list.length ? list[list.length - 1] : null; return l ? { name: l.name, to: l.to } : null; };
 
 const sendError = (res, e) => {
   if (e instanceof TravelerError) return res.status(e.status).json({ error: e.code, code: e.code, ...e.extra });
@@ -73,10 +76,21 @@ router.post('/data/checkout/init', authenticate, (req, res) => paymentCheckoutCo
 router.get('/data', authenticate, owner, async (req, res) => {
   try {
     const rows = await CompanyPayment.find({ companyId: req.travelerCompanyId, purpose: { $in: ['traveler_data', TRAVELER_PURPOSE] }, status: 'succeeded', 'meta.dataPlan': { $exists: true } })
-      .sort({ createdAt: -1 }).limit(10).select('createdAt meta.dataPlan meta.esim').lean();
+      .sort({ createdAt: -1 }).limit(10).select('createdAt meta.dataPlan meta.esim meta.esimSends').lean();
     res.set('Cache-Control', 'no-store');
-    return res.json({ esims: rows.map((r) => ({ id: String(r._id), boughtAt: r.createdAt, ...(publicEsimView(r.meta.esim, r.meta.dataPlan) || { status: 'preparing', destination: r.meta.dataPlan.destination, gb: r.meta.dataPlan.gb, days: r.meta.dataPlan.days }) })) });
+    return res.json({ esims: rows.map((r) => ({ id: String(r._id), boughtAt: r.createdAt, ...(publicEsimView(r.meta.esim, r.meta.dataPlan) || { status: 'preparing', destination: r.meta.dataPlan.destination, gb: r.meta.dataPlan.gb, days: r.meta.dataPlan.days }), sentTo: lastSend(r.meta.esimSends) })) });
   } catch (e) { return sendError(res, e); }
+});
+
+router.post('/data/:id/send', authenticate, owner, express.json({ limit: '5kb' }), async (req, res) => {
+  try {
+    if (!/^[0-9a-f]{24}$/i.test(String(req.params.id))) return res.status(404).json({ error: 'ESIM_NOT_FOUND', code: 'ESIM_NOT_FOUND' });
+    const sentTo = await sendTravelerEsim({ companyId: req.travelerCompanyId, esimId: req.params.id, body: req.body || {}, lang: req.body?.lang, replyTo: req.user?.email || null });
+    return res.json({ sentTo });
+  } catch (e) {
+    if (e instanceof EsimSendError) return res.status(e.status).json({ error: e.code, code: e.code });
+    return sendError(res, e);
+  }
 });
 
 router.post('/admin/:companyId/review', express.json({ limit: '10kb' }), async (req, res) => {
