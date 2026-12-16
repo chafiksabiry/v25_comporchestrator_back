@@ -20,7 +20,7 @@ import {
 import { TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, OFFER_CURRENCIES } from '../services/nomadOffers.js';
 import CompanyPayment from '../models/CompanyPayment.js';
 import { DATA_PRICES } from '../services/travelerDataPrices.js';
-import { DATA_PACKS, ESIM_FEE_CENTS, NUMBER_PART_CENTS, publicEsimView } from '../services/travelerPlus.js';
+import { DATA_PACKS, ESIM_FEE_CENTS, ESIM_FEE_BY_CURRENCY, NUMBER_PART_CENTS, publicEsimView } from '../services/travelerPlus.js';
 
 const router = express.Router();
 
@@ -42,7 +42,7 @@ const owner = async (req, res, next) => {
 router.get('/offer', (_req, res) => {
   res.set('Cache-Control', 'public, max-age=300');
   res.json({ priceCents: TRAVELER_PRICE_CENTS, prices: TRAVELER_PRICES, currencies: OFFER_CURRENCIES, days: TRAVELER_DAYS, includedMinutes: TRAVELER_INCLUDED_MINUTES, numberCountries: TRAVELER_NUMBER_COUNTRIES, oneTime: true,
-    plus: { packs: DATA_PACKS, esimFeeCents: ESIM_FEE_CENTS, numberPartCents: NUMBER_PART_CENTS, dataPricesByDestination: DATA_PRICES } });
+    plus: { packs: DATA_PACKS, esimFeeCents: ESIM_FEE_CENTS, esimFeeByCurrency: ESIM_FEE_BY_CURRENCY, numberPartCents: NUMBER_PART_CENTS, dataPricesByDestination: DATA_PRICES } });
 });
 
 router.get('/status', authenticate, owner, async (req, res) => {
