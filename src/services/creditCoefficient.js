@@ -1,19 +1,23 @@
 import { classifyZone } from './callZone.js';
 import { countryPrefixOf, toStrictE164 } from './outboundDestinations.js';
 import { internationalInsufficientText } from './browserOutbound.js';
-import { nomadFactorFor, nomadRate } from './nomadInternational.js';
+import { NOMAD_MINUTE_CENTS, nomadFactorFor, nomadRate } from './nomadInternational.js';
+import { intlBaseCentsForTier } from './nomadCredit.js';
 
 /**
  * NOMAD (crédit d'appels, 10/12/2026) : un appel SORTANT vers un autre pays débite, par minute entamée, prix de la grille / 0,11 minutes du
- * crédit (nomadInternational.js). Entrant ou même pays : 1. Prioritaire sur le coefficient du forfait (toujours 1 depuis le 26/11/2026).
+ * crédit (nomadInternational.js) ; EXPAT (16/12/2026) : max(prix de la grille, 0,15) / 0,15 minutes EXPAT. Entrant ou même pays : 1. Prioritaire sur le coefficient du forfait (toujours 1 depuis le 26/11/2026).
  */
-const defaultIsCredit = async (companyId) => (await import('./nomadCredit.js')).isNomadCreditCompany(companyId);
-export function nomadCallDetail(call, home) {
+// Rend le palier au crédit (texte, vrai) ou null : EXPAT (16/12/2026) convertit la grille avec une base de 0,15 au lieu de 0,11.
+const defaultIsCredit = async (companyId) => (await import('./nomadCredit.js')).creditTierOfCompany(companyId);
+/** Base de conversion de la grille selon la réponse de `isCredit` (palier texte ; `true` seul, ou palier inconnu : 0,11). */
+const intlBaseOf = (credit) => intlBaseCentsForTier(typeof credit === 'string' ? credit : null);
+export function nomadCallDetail(call, home, base = NOMAD_MINUTE_CENTS) {
   if (!isExplicitOutbound(call)) return { factor: 1, zone: 'domestic' };
   const to = toStrictE164(call?.to);
   if (!to) return { factor: 1, zone: null };
   const r = nomadRate(toStrictE164(call?.from) || home, to);
-  return { factor: r.international && r.cents !== null ? nomadFactorFor(r.cents) : 1, zone: r.international ? 'international' : 'domestic' };
+  return { factor: r.international && r.cents !== null ? nomadFactorFor(r.cents, base) : 1, zone: r.international ? 'international' : 'domestic' };
 }
 
 /**
@@ -181,12 +185,13 @@ export async function recordCallDecision({ sid, companyId, factor, zone = '', li
  */
 export async function planCreditCharging({ companyId, calls = [], loadLimits = defaultLoadLimits, country = companyHomeOf, lines = companyLinesOf, decisions = loadCallDecisions, isCredit = defaultIsCredit }) {
   try {
-    if (await isCredit(companyId)) {
+    const credit = await isCredit(companyId);
+    if (credit) {
       const [home, recorded] = await Promise.all([country(companyId), decisions(calls.map((c) => c?.sid || c?._id))]);
       return {
         factorOf: (call) => {
           const traced = recorded.get(String(call?.sid || call?._id || ''));
-          return traced !== undefined ? traced.factor : nomadCallDetail(call, home).factor;
+          return traced !== undefined ? traced.factor : nomadCallDetail(call, home, intlBaseOf(credit)).factor;
         },
         coefficient: 1,
       };
@@ -236,9 +241,10 @@ export async function creditFactorForCall({ companyId, call, loadLimits = defaul
  */
 export async function outboundCreditDecision({ companyId, limits, to, lineNumber = '', country = companyHomeOf, lines = companyLinesOf, isCredit = defaultIsCredit }) {
   try {
-    if (await isCredit(companyId)) {
+    const credit = await isCredit(companyId);
+    if (credit) {
       const line = toStrictE164(lineNumber);
-      const d = nomadCallDetail({ direction: 'outbound', to, from: line }, line || (await country(companyId)));
+      const d = nomadCallDetail({ direction: 'outbound', to, from: line }, line || (await country(companyId)), intlBaseOf(credit));
       // coefficient > 1 : la décision est tracée (le débit la relit) ; 1 : rien à tracer.
       return { factor: d.factor, zone: d.zone || '', line: line || '', coefficient: d.factor };
     }
@@ -298,13 +304,14 @@ export function buildCreditsOverview({ minutes, planMinutesIncluded = 0, coeffic
 export async function debitsForCalls({ companyId, calls = [], loadLimits = defaultLoadLimits, country = companyHomeOf, lines = companyLinesOf, decisions = loadCallDecisions, isCredit = defaultIsCredit }) {
   const out = {};
   try {
-    if (await isCredit(companyId)) {
+    const credit = await isCredit(companyId);
+    if (credit) {
       const [home, recorded] = await Promise.all([country(companyId), decisions(calls.map((c) => c?.sid || c?._id))]);
       for (const call of calls) {
         const key = String(call?.sid || call?._id || '');
         if (!key) continue;
         const traced = recorded.get(key);
-        const d = traced !== undefined ? { factor: traced.factor, zone: traced.zone } : nomadCallDetail(call, home);
+        const d = traced !== undefined ? { factor: traced.factor, zone: traced.zone } : nomadCallDetail(call, home, intlBaseOf(credit));
         if (d.zone === 'international') out[key] = { coefficient: d.factor, zone: d.zone };
       }
       return out;

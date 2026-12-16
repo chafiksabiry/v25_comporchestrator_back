@@ -159,7 +159,7 @@ export async function listPublishedPlans(options = {}, deps = {}) {
           features: displayFeatures,
           marketingFeatures,
           metadata: stripeProduct.metadata || {},
-          /** Palier canonique (nomad_solo, accueil, full_scope, multi_clients) ; anciennes valeurs converties. */
+          /** Palier canonique (nomad_solo, nomad_expat, nomad_traveler, accueil, full_scope, multi_clients) ; anciennes valeurs converties. */
           callcenterTier: callcenterTierFromMetadata(stripeProduct.metadata),
           /** Formule « Secrétariat avec agent IA » (palier accueil + `ai_agent=true`) : distincte de l'Accueil seul (autre prix, autre ligne). */
           ...(() => { const ai = aiAgentFromMetadata(stripeProduct.metadata); return { aiAgent: ai.aiAgent, aiAgentIncludedMinutes: ai.aiAgentIncludedMinutes, aiAgentOverageCentsTtc: ai.aiAgentOverageCentsTtc }; })(),
