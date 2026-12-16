@@ -10,9 +10,9 @@ import { DATA_PRICES, COST_USD, DATA_CURRENCIES } from './travelerDataPrices.js'
 const TAG = '[traveler-plus]';
 /** Packs data (16/12/2026) : 1 Go 7 jours, 3 Go 15 jours, 10 Go 30 jours. */
 export const DATA_PACKS = Object.freeze([{ gb: 1, days: 7 }, { gb: 3, days: 15 }, { gb: 10, days: 30 }]);
-export const ESIM_FEE_CENTS = 250;
-/** Prix de l’eSIM au premier achat par devise (identique au portail) : 2,50 € / $ / £ / $ CA ; autres devises = 2,50 $ au taux BCE du 15/12/2026, arrondis au 0,50 supérieur. */
-export const ESIM_FEE_BY_CURRENCY = Object.freeze({ EUR: 250, USD: 250, GBP: 250, CAD: 250, CHF: 250, AUD: 400, NZD: 500, SEK: 2650, NOK: 2550, DKK: 1750, PLN: 1050, CZK: 5750, SGD: 350, HKD: 2000, AED: 950, SAR: 950, QAR: 950 });
+export const ESIM_FEE_CENTS = 299;
+/** Prix de l’eSIM au premier achat par devise (identique au portail, consigne du 16/12/2026) : 2,50 $ convertis dans chaque devise (taux BCE du 15/12/2026 ; AED, SAR, QAR : parité au dollar), arrondis au ,99 supérieur. */
+export const ESIM_FEE_BY_CURRENCY = Object.freeze({ EUR: 299, USD: 299, GBP: 199, CAD: 399, CHF: 299, AUD: 399, NZD: 499, SEK: 2699, NOK: 2599, DKK: 1799, PLN: 1099, CZK: 5799, SGD: 399, HKD: 1999, AED: 999, SAR: 999, QAR: 999 });
 export const esimFeeCents = (currency) => ESIM_FEE_BY_CURRENCY[String(currency || '').toUpperCase()] ?? ESIM_FEE_CENTS;
 /** Part numéro de Traveler+ (numéro, 10 minutes, IA), par devise du numéro. */
 export const NUMBER_PART_CENTS = Object.freeze({ EUR: 500, USD: 500, GBP: 700, CAD: 700 });
