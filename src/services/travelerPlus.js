@@ -5,12 +5,15 @@
  */
 import { travelerPriceFor } from './nomadOffers.js';
 import { createEsimAccessClient, EsimAccessError } from './esimAccess.js';
-import { DATA_PRICES, COST_USD } from './travelerDataPrices.js';
+import { DATA_PRICES, COST_USD, DATA_CURRENCIES } from './travelerDataPrices.js';
 
 const TAG = '[traveler-plus]';
 /** Packs data (16/12/2026) : 1 Go 7 jours, 3 Go 15 jours, 10 Go 30 jours. */
 export const DATA_PACKS = Object.freeze([{ gb: 1, days: 7 }, { gb: 3, days: 15 }, { gb: 10, days: 30 }]);
 export const ESIM_FEE_CENTS = 250;
+/** Prix de l’eSIM au premier achat par devise (identique au portail) : 2,50 € / $ / £ / $ CA ; autres devises = 2,50 $ au taux BCE du 15/12/2026, arrondis au 0,50 supérieur. */
+export const ESIM_FEE_BY_CURRENCY = Object.freeze({ EUR: 250, USD: 250, GBP: 250, CAD: 250, CHF: 250, AUD: 400, NZD: 500, SEK: 2650, NOK: 2550, DKK: 1750, PLN: 1050, CZK: 5750, SGD: 350, HKD: 2000, AED: 950, SAR: 950, QAR: 950 });
+export const esimFeeCents = (currency) => ESIM_FEE_BY_CURRENCY[String(currency || '').toUpperCase()] ?? ESIM_FEE_CENTS;
 /** Part numéro de Traveler+ (numéro, 10 minutes, IA), par devise du numéro. */
 export const NUMBER_PART_CENTS = Object.freeze({ EUR: 500, USD: 500, GBP: 700, CAD: 700 });
 /** Achat accepté jusqu'à + 10 % du prix d'achat de la grille : au-delà, pas de commande (marge protégée). */
@@ -33,18 +36,18 @@ export function travelerPlusPriceFor(numberCountry, destination, packIndex = 1) 
   const data = dataPriceCents(base.currency, destination, i);
   const part = NUMBER_PART_CENTS[base.currency];
   if (data == null || part == null) return null;
-  return { cents: data + part + ESIM_FEE_CENTS, currency: base.currency, destination: norm(destination), pack: i, gb: DATA_PACKS[i].gb, days: DATA_PACKS[i].days, dataCents: data, esimCents: ESIM_FEE_CENTS };
+  return { cents: data + part + esimFeeCents(base.currency), currency: base.currency, destination: norm(destination), pack: i, gb: DATA_PACKS[i].gb, days: DATA_PACKS[i].days, dataCents: data, esimCents: esimFeeCents(base.currency) };
 }
 
-export const DATA_ONLY_CURRENCIES = Object.freeze(['EUR', 'USD', 'GBP', 'CAD']);
-/** Traveler data seule : data du pack + eSIM 2,50, dans la devise choisie (€, $, £, $ CA). */
+export const DATA_ONLY_CURRENCIES = DATA_CURRENCIES;
+/** Traveler data seule : data du pack + eSIM 2,50, dans la devise du client (convertible : €, $, £, $ CA, CHF, AED…). */
 export function travelerDataPriceFor(currency, destination, packIndex = 1) {
   const cur = norm(currency);
   const i = packIndexOf(packIndex);
   if (!DATA_ONLY_CURRENCIES.includes(cur) || i === null) return null;
   const data = dataPriceCents(cur, destination, i);
   if (data == null) return null;
-  return { cents: data + ESIM_FEE_CENTS, currency: cur, destination: norm(destination), pack: i, gb: DATA_PACKS[i].gb, days: DATA_PACKS[i].days, dataCents: data, esimCents: ESIM_FEE_CENTS };
+  return { cents: data + esimFeeCents(cur), currency: cur, destination: norm(destination), pack: i, gb: DATA_PACKS[i].gb, days: DATA_PACKS[i].days, dataCents: data, esimCents: esimFeeCents(cur) };
 }
 
 /** Forfait eSIM Access du pack choisi pour la destination (ex. MA_3_15). */
