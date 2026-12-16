@@ -17,8 +17,8 @@ import {
 } from '../services/nomadTraveler.js';
 import { TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, OFFER_CURRENCIES } from '../services/nomadOffers.js';
 import CompanyPayment from '../models/CompanyPayment.js';
-import { DATA_ZONE_OF } from '../services/travelerPlusZones.js';
-import { TRAVELER_PLUS_DATA_DAYS, TRAVELER_PLUS_DATA_GB, TRAVELER_PLUS_PRICES, publicEsimView } from '../services/travelerPlus.js';
+import { DATA_PRICES } from '../services/travelerDataPrices.js';
+import { DATA_PACKS, ESIM_FEE_CENTS, NUMBER_PART_CENTS, publicEsimView } from '../services/travelerPlus.js';
 
 const router = express.Router();
 
@@ -40,7 +40,7 @@ const owner = async (req, res, next) => {
 router.get('/offer', (_req, res) => {
   res.set('Cache-Control', 'public, max-age=300');
   res.json({ priceCents: TRAVELER_PRICE_CENTS, prices: TRAVELER_PRICES, currencies: OFFER_CURRENCIES, days: TRAVELER_DAYS, includedMinutes: TRAVELER_INCLUDED_MINUTES, numberCountries: TRAVELER_NUMBER_COUNTRIES, oneTime: true,
-    plus: { dataGb: TRAVELER_PLUS_DATA_GB, dataDays: TRAVELER_PLUS_DATA_DAYS, pricesByCurrency: TRAVELER_PLUS_PRICES, zones: DATA_ZONE_OF } });
+    plus: { packs: DATA_PACKS, esimFeeCents: ESIM_FEE_CENTS, numberPartCents: NUMBER_PART_CENTS, dataPricesByDestination: DATA_PRICES } });
 });
 
 router.get('/status', authenticate, owner, async (req, res) => {
@@ -49,7 +49,7 @@ router.get('/status', authenticate, owner, async (req, res) => {
     const last = await CompanyPayment.findOne({ companyId: req.travelerCompanyId, purpose: TRAVELER_PURPOSE }).sort({ createdAt: -1 }).select('status meta.numberPurchase meta.chosenNumber meta.dataPlan meta.esim currency').lean();
     res.set('Cache-Control', 'no-store');
     // Traveler+ : eSIM (statut, code d'installation quand elle est prête), jamais le coût d'achat ni les références eSIM Access.
-    const dataEsim = last?.meta?.dataPlan ? (publicEsimView(last.meta.esim) || { status: 'preparing', destination: last.meta.dataPlan.destination, gb: last.meta.dataPlan.gb, days: last.meta.dataPlan.days }) : null;
+    const dataEsim = last?.meta?.dataPlan ? (publicEsimView(last.meta.esim, last.meta.dataPlan) || { status: 'preparing', destination: last.meta.dataPlan.destination, gb: last.meta.dataPlan.gb, days: last.meta.dataPlan.days }) : null;
     return res.json({ ...status, lastPayment: last ? { status: last.status, currency: last.currency, numberPurchase: last.meta?.numberPurchase || null, chosenNumber: last.meta?.chosenNumber || null, ...(dataEsim ? { dataEsim } : {}) } : null });
   } catch (e) { return sendError(res, e); }
 });
