@@ -18,7 +18,7 @@ import { config } from '../config/env.js';
 import { handlePhoneLineInvoiceEvent, handlePhoneLineSubscriptionDeleted } from '../services/phoneLineSubscription.js';
 import { currencyForCountry, pickCurrency } from '../services/currency.js';
 import { stripeLocaleFromRequest } from '../services/stripeLocale.js';
-import { callcenterTierFromMetadata } from '../services/callcenterTier.js';
+import { callcenterTierFromMetadata, isNomadSubscriptionTier } from '../services/callcenterTier.js';
 import { soloCheckoutEligibility } from '../services/numberAvailability.js';
 import { onStripeSubscriptionEnded } from '../services/nomadNumberLifecycle.js';
 import { existingNomadSubscriptionGate, nomadPendingNumberPurchase, nomadSoloPaymentGate, purchaseChosenNumberAfterPayment } from '../services/nomadSoloPayment.js';
@@ -204,7 +204,7 @@ export const subscriptionController = {
       // NOMAD (défaut 8, #618) : achat du numéro choisi encore en cours après le paiement -> `pendingNumberPurchase` (le portail attend
       // au lieu de proposer un autre numéro ; un achat resté en cours plus de 2 min est résolu ici, comme à la confirmation).
       let pendingNumberPurchase = null;
-      if (callcenterTierFromMetadata(metadataObject(payload.planId?.metadata)) === 'nomad_solo') {
+      if (isNomadSubscriptionTier(callcenterTierFromMetadata(metadataObject(payload.planId?.metadata)))) {
         pendingNumberPurchase = await nomadPendingNumberPurchase(companyId).catch(() => null);
       }
       res.json({ success: true, data: payload, limits, ...(pendingNumberPurchase ? { pendingNumberPurchase } : {}) });
@@ -273,7 +273,7 @@ export const subscriptionController = {
       // constaté impossible, (c) numéro choisi revérifié maintenant (aucune réservation). Le numéro choisi est gardé sur le paiement
       // pour être acheté à la confirmation.
       let nomadChosenNumber = null;
-      if (callcenterTierFromMetadata(resolved.productMetadata ?? plan.metadata) === 'nomad_solo') {
+      if (isNomadSubscriptionTier(callcenterTierFromMetadata(resolved.productMetadata ?? plan.metadata))) {
         // Jamais un second abonnement NOMAD (défaut 2, #618) : actif ou impayé -> 409 NOMAD_SUBSCRIPTION_EXISTS (régularisation par le
         // portail client Stripe pour un impayé), avant toute autre vérification et tout paiement.
         const existing = await existingNomadSubscriptionGate(companyId);
@@ -530,7 +530,7 @@ export const subscriptionController = {
       if (priceMetadata == null) {
         return res.status(503).json({ error: 'Price details unavailable', code: 'AVAILABILITY_UNAVAILABLE', retryable: true });
       }
-      if (callcenterTierFromMetadata(priceMetadata) === 'nomad_solo') {
+      if (isNomadSubscriptionTier(callcenterTierFromMetadata(priceMetadata))) {
         const existing = await existingNomadSubscriptionGate(companyId);
         if (!existing.ok) return res.status(existing.status).json(existing.body);
         const eligibility = await soloCheckoutEligibility(req, companyId);

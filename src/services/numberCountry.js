@@ -2,6 +2,7 @@ import { companyNumberProfile, DEFAULT_COMPANY_COUNTRY, normalizeCountryCode, Sc
 import { countryOfE164 } from '../utils/e164Country.js';
 import { isEuropeCountry, numberCountryAllowed } from '../utils/europeZone.js';
 import { loadCompanyPlanLimits } from './planLimits.js';
+import { isNomadSubscriptionTier } from './callcenterTier.js';
 import { sameNumberZone } from '../utils/numberZone.js';
 import { getIdentityConfig } from './identity/config.js';
 
@@ -29,7 +30,7 @@ export const IDENTITY_REVERIFICATION_REQUIRED = 'IDENTITY_REVERIFICATION_REQUIRE
  */
 export async function isSoloProfileStrict(companyId, { loadLimits, hasIdentityRecord } = {}) {
   const limits = await (loadLimits || (async (id) => (await import('./planLimits.js')).loadCompanyPlanLimits(id)))(companyId);
-  if (limits) return limits.product === 'callcenter' && limits.callcenterTier === 'nomad_solo';
+  if (limits) return limits.product === 'callcenter' && isNomadSubscriptionTier(limits.callcenterTier);
   return Boolean(await (hasIdentityRecord || defaultHasIdentityRecord)(companyId));
 }
 
@@ -107,7 +108,7 @@ async function soloIdentityGate(companyId, scope, { countryCode, phoneNumber, al
  * @returns {Promise<{ok: true} | {ok: false, status: number, body: object}>}
  */
 export async function nomadPurchaseIdentityGate(companyId, limits, { phoneNumber } = {}, deps = {}) {
-  if (!(limits?.product === 'callcenter' && limits?.callcenterTier === 'nomad_solo')) return { ok: true };
+  if (!(limits?.product === 'callcenter' && isNomadSubscriptionTier(limits?.callcenterTier))) return { ok: true };
   if ((deps.identityConfig || getIdentityConfig)().enabled) return { ok: true };
   let verified;
   try {
@@ -183,7 +184,7 @@ export async function checkNumberCountry(req, companyId, { countryCode, phoneNum
   if (asCompany.refused !== asSolo.refused || asCompany.country !== asSolo.country) {
     try {
       const limits = await (deps.loadLimits || loadCompanyPlanLimits)(companyId);
-      solo = limits?.product === 'callcenter' && limits?.callcenterTier === 'nomad_solo';
+      solo = limits?.product === 'callcenter' && isNomadSubscriptionTier(limits?.callcenterTier);
     } catch {
       return { ok: false, status: 503, body: { error: 'Company plan lookup failed' } };
     }

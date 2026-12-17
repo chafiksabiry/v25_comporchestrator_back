@@ -79,3 +79,22 @@ test('catalogue publié : Stripe injoignable ou non configuré -> prix non confi
   assert.equal(off.stripeAvailable, false);
   assert.deepEqual(off.plans, [], 'sans Stripe, aucun prix de la base locale');
 });
+
+test('prix présent dans la liste des prix actifs : publié sans relecture un par un (pas de dépassement de la limite Stripe)', async () => {
+  const { listPublishedPlans } = await import('../services/publishedPlans.js');
+  let resolves = 0;
+  const product = { name: 'HARX Expat', description: '', metadata: { harx_product: 'callcenter', callcenter_tier: 'nomad_expat' } };
+  const price = { id: 'price_expat', active: true, currency: 'eur', unit_amount: 1399, recurring: { interval: 'month' }, product };
+  const stripe = {
+    isConfigured: () => true,
+    getPublicPlans: async () => [price],
+    resolveSubscriptionPriceId: async () => { resolves += 1; throw new Error('rate limited'); },
+    retrievePriceWithProduct: async () => { throw new Error('ne doit pas être appelé'); },
+  };
+  const rows = [{ _id: 'p1', name: 'HARX Expat', stripePriceId: 'price_expat', isPopular: false }];
+  const Plan = { exists: async () => true, find: async () => rows, findByIdAndUpdate: async () => null, create: async () => null };
+  const { plans } = await listPublishedPlans({ product: 'callcenter', currency: 'eur' }, { stripe, Plan, logger: { warn() {} } });
+  assert.equal(resolves, 0);
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].callcenterTier, 'nomad_expat');
+});

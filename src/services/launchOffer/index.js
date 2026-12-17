@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { createLaunchOfferService } from './service.js';
 import { createMongoStore } from './store.js';
 import { launchEmail } from './emails.js';
-import { callcenterTierFromMetadata, isNomadTier } from '../callcenterTier.js';
+import { callcenterTierFromMetadata, isNomadSubscriptionTier, isNomadTier } from '../callcenterTier.js';
 import { currencyForCountry, pickCurrency } from '../currency.js';
 import { clientIp } from '../../integrations/clientIp.js';
 import { config } from '../../config/env.js';
@@ -39,7 +39,8 @@ export async function defaultLaunchDeps() {
   const nomadSubs = async (companyIds) => (await Subscription.find({ companyId: { $in: companyIds.map(String) } }).populate('planId').lean())
     .filter((s) => isNomadTier(tierOf(s)));
   const soloSubOf = async (companyId) => {
-    const subs = (await nomadSubs([companyId])).filter((s) => tierOf(s) === 'nomad_solo');
+    // Abonnement NOMAD ou EXPAT (16/12/2026) : mêmes exclusions et même parrainage ; le mois offert reste un mois NOMAD (resolvePlan).
+    const subs = (await nomadSubs([companyId])).filter((s) => isNomadSubscriptionTier(tierOf(s)));
     return subs.find((s) => LIVE.includes(s.status)) || subs[0] || null;
   };
 
@@ -123,7 +124,7 @@ export async function defaultLaunchDeps() {
     linesOf: (companyId) => PhoneNumber.find({ companyId: String(companyId) }).select('phoneNumber').lean(),
     hasCard: (customerId) => stripeService.hasUsablePaymentMethod(customerId),
     activeNomadOwners: async () => {
-      const subs = (await Subscription.find({ status: { $in: ['active', 'trialing'] } }).populate('planId').lean()).filter((s) => tierOf(s) === 'nomad_solo');
+      const subs = (await Subscription.find({ status: { $in: ['active', 'trialing'] } }).populate('planId').lean()).filter((s) => isNomadSubscriptionTier(tierOf(s)));
       const out = [];
       for (const s of subs) out.push({ companyId: String(s.companyId), userId: String(s.userId), fullName: (await account(s.userId).catch(() => null))?.fullName || '' });
       return out;

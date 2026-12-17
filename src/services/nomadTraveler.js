@@ -250,7 +250,10 @@ export async function fulfillTravelerPurchase(payment, deps = {}) {
   const userId = String(payment.meta?.userId || '');
   if (!userId) throw new Error('Traveler payment without userId');
   // Montant et devise contrôlés contre le prix du pays du numéro (Canada 14,99 $ CA, autres 9,99) : jamais un autre montant.
-  const expected = travelerPriceFor(payment.meta?.chosenNumber?.country || travelerNumberCountry(payment.meta?.chosenNumber?.phoneNumber));
+  const numberCountry = payment.meta?.chosenNumber?.country || travelerNumberCountry(payment.meta?.chosenNumber?.phoneNumber);
+  // Traveler+ (16/12/2026) : prix de la destination et du pack data enregistrés sur le paiement.
+  const plusModule = payment.meta?.dataPlan ? await import('./travelerPlus.js') : null;
+  const expected = plusModule ? plusModule.travelerPlusPriceFor(numberCountry, payment.meta.dataPlan.destination, payment.meta.dataPlan.pack ?? 1) : travelerPriceFor(numberCountry);
   if (!expected || Number(payment.amount) !== expected.cents || String(payment.currency || '').toUpperCase() !== expected.currency) throw new Error('TRAVELER_AMOUNT_MISMATCH');
   const plan = await (deps.ensurePlan || ensureTravelerPlan)();
   const { Subscription } = await import('../models/Subscription.js');
@@ -275,7 +278,11 @@ export async function fulfillTravelerPurchase(payment, deps = {}) {
     await (deps.grantTokens || ensureTravelerTokensGranted)(companyId);
   } catch (e) { console.warn(`${TAG} jetons IA inclus non accordés (reprise à la prochaine lecture du solde) :`, e?.message || e); }
   const numberPurchase = await purchaseTravelerNumber(payment, deps);
-  return { activated: true, numberPurchase };
+  let esim = null;
+  if (plusModule) {
+    try { esim = await (deps.fulfillData || plusModule.fulfillTravelerPlusData)(payment); } catch (e) { console.error(`${TAG} eSIM Traveler+ non commandée :`, e?.message || e); }
+  }
+  return { activated: true, numberPurchase, ...(plusModule ? { esim } : {}) };
 }
 
 /** Achat du numéro choisi, une seule fois (réservation atomique sur le paiement), par la route d'achat Twilio de NOMAD (achat interne). */

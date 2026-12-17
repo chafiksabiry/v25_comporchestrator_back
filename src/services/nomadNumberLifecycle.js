@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import { config } from '../config/env.js';
-import { callcenterTierFromMetadata } from './callcenterTier.js';
+import { callcenterTierFromMetadata, isNomadSubscriptionTier } from './callcenterTier.js';
 import { hasReleasedStatus, heldNumbers } from './inventoryHolders.js';
 import { foreignHarxHost } from './inboundWebhook.js';
 import { configuredTrialNumbers } from './trialCall/config.js';
@@ -44,7 +44,8 @@ export function countedLineFilter(companyId) {
 }
 
 const metadataOf = (m) => (m instanceof Map ? Object.fromEntries(m.entries()) : m && typeof m === 'object' ? m : {});
-export const isNomadSubscription = (s) => callcenterTierFromMetadata(metadataOf(s?.planId?.metadata)) === 'nomad_solo';
+// NOMAD et EXPAT (16/12/2026, même cycle de vie du numéro).
+export const isNomadSubscription = (s) => isNomadSubscriptionTier(callcenterTierFromMetadata(metadataOf(s?.planId?.metadata)));
 const time = (d) => (d ? new Date(d).getTime() : NaN);
 const id = (x) => (x == null ? '' : String(x));
 

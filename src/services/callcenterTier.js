@@ -1,12 +1,13 @@
 /**
  * Paliers Call Centre : valeur de la métadonnée Stripe `callcenter_tier` du produit.
- * Identifiants du front (src/domain/plans.ts) : nomad_solo, accueil, full_scope, multi_clients.
+ * Identifiants du front (src/domain/plans.ts) : nomad_solo, nomad_expat, accueil, full_scope, multi_clients.
  * Anciennes valeurs encore lues : essentiel, equipe, multi_pays.
  */
-export const CALLCENTER_TIERS = ['nomad_solo', 'nomad_traveler', 'accueil', 'full_scope', 'multi_clients'];
+export const CALLCENTER_TIERS = ['nomad_solo', 'nomad_expat', 'nomad_traveler', 'accueil', 'full_scope', 'multi_clients'];
 
 export const CALLCENTER_TIER_ALIASES = {
   essentiel: 'nomad_solo',
+  expat: 'nomad_expat',
   equipe: 'full_scope',
   multi_pays: 'multi_clients',
 };
@@ -16,17 +17,25 @@ export const CALLCENTER_TIER_ALIASES = {
  * Seul nomad_solo (ex-essentiel) était plafonné avant ; les autres paliers ne sont pas plafonnés
  * tant que le dirigeant ne renseigne pas `activeLocalNumbers` sur le produit Stripe.
  */
-export const CALLCENTER_TIER_LINES = { nomad_solo: 1, nomad_traveler: 1 };
+export const CALLCENTER_TIER_LINES = { nomad_solo: 1, nomad_expat: 1, nomad_traveler: 1 };
 
-/** Offres NOMAD (une seule personne) : NOMAD (abonnement) et NOMAD Traveler (paiement unique, 21 jours). */
-export const NOMAD_TIERS = Object.freeze(['nomad_solo', 'nomad_traveler']);
+/**
+ * Offres NOMAD par abonnement mensuel Stripe (décision du fondateur du 16/12/2026) : NOMAD (`nomad_solo`, sans SMS) et EXPAT
+ * (`nomad_expat`, identique à NOMAD sauf la minute du crédit à 0,15, les SMS envoyés et reçus, et le prix mensuel × 1,5).
+ * Partout où NOMAD est reconnu comme abonnement (parcours de souscription, numéro, cycle de vie, mois offert…), EXPAT l'est aussi.
+ */
+export const NOMAD_SUBSCRIPTION_TIERS = Object.freeze(['nomad_solo', 'nomad_expat']);
+export const isNomadSubscriptionTier = (tier) => NOMAD_SUBSCRIPTION_TIERS.includes(tier);
+
+/** Offres NOMAD (une seule personne) : NOMAD et EXPAT (abonnements) et NOMAD Traveler (paiement unique). */
+export const NOMAD_TIERS = Object.freeze([...NOMAD_SUBSCRIPTION_TIERS, 'nomad_traveler']);
 export const isNomadTier = (tier) => NOMAD_TIERS.includes(tier);
 
 /**
  * Minutes incluses imposées par palier (décisions du fondateur du 26/11/2026) : NOMAD 120 par mois (au lieu de 30), NOMAD Traveler 30.
  * Règle de gestion : prioritaire sur la métadonnée Stripe « COMMUNICATION MINUTES Included » (voir stripeService.extractStripeProductLimits).
  */
-export const INCLUDED_MINUTES_BY_TIER = Object.freeze({ nomad_solo: 15, nomad_traveler: 10 });
+export const INCLUDED_MINUTES_BY_TIER = Object.freeze({ nomad_solo: 15, nomad_expat: 60, nomad_traveler: 10 });
 
 /** Palier canonique ou null (valeur absente ou inconnue). Insensible à la casse, aux espaces, aux tirets et espaces internes. */
 export function normalizeCallcenterTier(value) {

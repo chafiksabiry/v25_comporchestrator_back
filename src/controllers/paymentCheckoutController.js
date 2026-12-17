@@ -10,14 +10,14 @@ import { bundleAmountCents, bundleLabel, parseBundleQuantities } from '../servic
 import { config } from '../config/env.js';
 import { paypalCaptureId, paypalCaptureNotCompleted, paypalOrderMismatch, stripeSessionMismatch } from '../services/paymentVerification.js';
 import { FALLBACK_PURCHASE_CURRENCY, formatAmountLabel, offerPurchaseCurrency } from '../services/purchaseCurrency.js';
-import { blockCentsFor, minutePacksFor, MINUTE_BLOCK, NOMAD_INCLUDED_MINUTES, TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, travelerPriceFor, NOMAD_ACTIVE_COUNTRIES, NOMAD_SOON_COUNTRIES } from '../services/nomadOffers.js';
+import { blockCentsFor, minutePacksFor, MINUTE_BLOCK, EXPAT_INCLUDED_MINUTES, EXPAT_TIER, NOMAD_INCLUDED_MINUTES, TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, travelerPriceFor, NOMAD_ACTIVE_COUNTRIES, NOMAD_SOON_COUNTRIES } from '../services/nomadOffers.js';
 import { MAX_SMS_PER_PURCHASE, SMS_BLOCK, smsBlockPriceCents, smsPacksFor } from '../services/smsOffers.js';
 import {
   computeMinutesPurchaseCents,
   computeTokensPurchaseCents,
   getPlatformPricing,
 } from '../config/minutesPricing.js';
-import { CREDIT_PACKS_CENTS, CREDIT_STEP_CENTS, MAX_CREDIT_PURCHASE_CENTS, MINUTE_RATE_CENTS, TRAVELER_MINUTE_RATE_CENTS, creditPurchaseMinutes, creditRateOfCompany } from '../services/nomadCredit.js';
+import { CREDIT_PACKS_CENTS, CREDIT_STEP_CENTS, EXPAT_MINUTE_RATE_CENTS, MAX_CREDIT_PURCHASE_CENTS, MINUTE_RATE_CENTS, TRAVELER_MINUTE_RATE_CENTS, creditPurchaseMinutes, creditRateOfCompany } from '../services/nomadCredit.js';
 
 // Le portefeuille (dépôt) reste en EUR : c'est le registre des commissions, pas un achat de produit.
 const WALLET_CURRENCY = 'EUR';
@@ -123,7 +123,9 @@ export const paymentCheckoutController = {
         /** Recharges de minutes : Stripe seulement (décision du 26/11 : pas de PayPal pour les minutes). */
         minutesProviders: ['stripe'],
         offers: {
-          nomad: { includedMinutes: NOMAD_INCLUDED_MINUTES, includedMinutesScope: 'inbound', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES },
+          nomad: { includedMinutes: NOMAD_INCLUDED_MINUTES, includedMinutesScope: 'inbound', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES, sms: false },
+          // EXPAT (16/12/2026) : comme NOMAD (prix lu dans Stripe, palier `nomad_expat`), minute du crédit à 0,15, SMS envoyés et reçus.
+          expat: { tier: EXPAT_TIER, includedMinutes: EXPAT_INCLUDED_MINUTES, includedMinutesScope: 'all', numberCountries: NOMAD_ACTIVE_COUNTRIES, comingSoonCountries: NOMAD_SOON_COUNTRIES, sms: true, minuteRateCents: EXPAT_MINUTE_RATE_CENTS },
           traveler: { priceCents: TRAVELER_PRICE_CENTS, prices: TRAVELER_PRICES, days: TRAVELER_DAYS, includedMinutes: TRAVELER_INCLUDED_MINUTES, numberCountries: TRAVELER_NUMBER_COUNTRIES, oneTime: true },
         },
         pricing: {
@@ -132,7 +134,7 @@ export const paymentCheckoutController = {
           minuteBlock: { minutes: MINUTE_BLOCK.minutes, priceCents: blockCentsFor(currency) },
           minutePacks: minutePacksFor(currency),
           // Crédit d'appels NOMAD (10/12/2026) : 0,11 la minute (appel ou partie de SMS), recharges par montant, même chiffre dans les quatre devises.
-          callCredit: { minuteRateCents: MINUTE_RATE_CENTS, travelerMinuteRateCents: TRAVELER_MINUTE_RATE_CENTS, packsCents: CREDIT_PACKS_CENTS, stepCents: CREDIT_STEP_CENTS, maxCents: MAX_CREDIT_PURCHASE_CENTS },
+          callCredit: { minuteRateCents: MINUTE_RATE_CENTS, expatMinuteRateCents: EXPAT_MINUTE_RATE_CENTS, travelerMinuteRateCents: TRAVELER_MINUTE_RATE_CENTS, packsCents: CREDIT_PACKS_CENTS, stepCents: CREDIT_STEP_CENTS, maxCents: MAX_CREDIT_PURCHASE_CENTS },
           minutesCustomRateCents: blockCentsFor(currency) / MINUTE_BLOCK.minutes,
           minutesCustomRateEuros: blockCentsFor(currency) / MINUTE_BLOCK.minutes / 100,
           tokenPacks: pricing.tokenPacks,
@@ -180,14 +182,20 @@ export const paymentCheckoutController = {
         const line = await smsLineOf(companyId);
         if (!purchaseLineId && line?._id) purchaseLineId = String(line._id);
         if (!line || !(await lineHasSms(line))) return res.status(409).json({ error: 'sms_not_available', code: 'SMS_NOT_AVAILABLE', message: 'Les SMS ne sont pas disponibles sur ce numéro. Vos appels, le journal et le répondeur fonctionnent comme d’habitude.' });
-        // NOMAD (10/12/2026) : SMS décomptés du crédit d'appels : plus de pack de SMS (rechargez le crédit).
-        const { isNomadCreditCompany } = await import('../services/nomadCredit.js');
-        if (await isNomadCreditCompany(companyId)) return res.status(409).json({ error: 'sms_in_call_credit', code: 'SMS_IN_CALL_CREDIT', message: 'Vos SMS sont décomptés de votre crédit d’appels : rechargez votre crédit.' });
+        // NOMAD sans SMS (16/12/2026) : 403 SMS_NOT_IN_OFFER. EXPAT et Traveler (10/12/2026) : SMS décomptés du crédit d'appels :
+        // plus de pack de SMS (rechargez le crédit).
+        const { creditTierOfCompany, smsAllowedForTier } = await import('../services/nomadCredit.js');
+        const creditTier = await creditTierOfCompany(companyId);
+        if (!smsAllowedForTier(creditTier)) {
+          const { SMS_MESSAGES, SMS_NOT_IN_OFFER, NOT_IN_OFFER_TEXTS } = await import('../services/smsService.js');
+          return res.status(403).json({ error: 'sms_not_in_offer', code: SMS_NOT_IN_OFFER, message: SMS_MESSAGES[SMS_NOT_IN_OFFER], ...NOT_IN_OFFER_TEXTS });
+        }
+        if (creditTier) return res.status(409).json({ error: 'sms_in_call_credit', code: 'SMS_IN_CALL_CREDIT', message: 'Vos SMS sont décomptés de votre crédit d’appels : rechargez votre crédit.' });
       }
 
       const currency = purpose === 'wallet_deposit' ? WALLET_CURRENCY : await offerPurchaseCurrency(req, companyId, { phoneNumberId: purchaseLineId });
       const credit = purpose === 'minutes_purchase' && creditCents != null;
-      // Prix de la minute du crédit : 0,11 (NOMAD) ou 0,19 (NOMAD Traveler, 10/12/2026).
+      // Prix de la minute du crédit : 0,11 (NOMAD), 0,15 (EXPAT, 16/12/2026) ou 0,19 (NOMAD Traveler, 10/12/2026).
       const creditRate = credit ? await creditRateOfCompany(companyId) : MINUTE_RATE_CENTS;
       const amountCents = await computeAmountCents(purpose, { amountEuros, minutes, tokens, sms, currency, creditCents: credit ? creditCents : undefined });
       if (amountCents == null || amountCents <= 0) {
@@ -373,7 +381,7 @@ export const paymentCheckoutController = {
    */
   async initTravelerCheckout(req, res) {
     try {
-      const { companyId, chosenNumber, currency: askedCurrency, returnUrl, apiBaseUrl, uiMode } = req.body || {};
+      const { companyId, chosenNumber, currency: askedCurrency, returnUrl, apiBaseUrl, uiMode, dataDestination, dataPack } = req.body || {};
       const embedded = uiMode === 'embedded';
       if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) return res.status(400).json({ error: 'Valid companyId is required', code: 'INVALID_COMPANY' });
       const access = await guardCompanyAccess(req, res, companyId, { ownerOnly: true });
@@ -386,8 +394,19 @@ export const paymentCheckoutController = {
       if (!availability.available) return res.status(409).json({ error: 'NUMBER_NO_LONGER_AVAILABLE', code: 'NUMBER_NO_LONGER_AVAILABLE' });
       if (!stripeService.isConfigured()) return res.status(503).json({ error: 'Stripe not configured', code: 'STRIPE_UNAVAILABLE' });
       // Prix et devise fixés par le pays du numéro choisi (Canada : 14,99 $ CA ; US 9,99 $ ; UK 9,99 £ ; FR 9,99 €), jamais par la demande.
-      const price = travelerPriceFor(gate.chosen.country);
-      if (!price) return res.status(400).json({ error: 'TRAVELER_NUMBER_NOT_ALLOWED', code: 'TRAVELER_NUMBER_NOT_ALLOWED' });
+      const basePrice = travelerPriceFor(gate.chosen.country);
+      if (!basePrice) return res.status(400).json({ error: 'TRAVELER_NUMBER_NOT_ALLOWED', code: 'TRAVELER_NUMBER_NOT_ALLOWED' });
+      // Traveler+ (16/12/2026) : pack data choisi (1, 3 ou 10 Go) dans la destination, prix du pays de destination dans la devise du numéro.
+      let price = basePrice;
+      let dataPlan = null;
+      if (dataDestination) {
+        const plus = (await import('../services/travelerPlus.js'));
+        if (!plus.dataSalesOpen()) return res.status(503).json({ error: 'DATA_ORDERS_UNAVAILABLE', code: 'DATA_ORDERS_UNAVAILABLE' });
+        const p = plus.travelerPlusPriceFor(gate.chosen.country, dataDestination, dataPack ?? 1);
+        if (!p) return res.status(400).json({ error: 'DATA_DESTINATION_NOT_AVAILABLE', code: 'DATA_DESTINATION_NOT_AVAILABLE' });
+        price = { cents: p.cents, currency: p.currency };
+        dataPlan = { destination: p.destination, pack: p.pack, gb: p.gb, days: p.days };
+      }
       const currency = price.currency;
       void askedCurrency;
       const payment = await CompanyPayment.create({
@@ -397,7 +416,7 @@ export const paymentCheckoutController = {
         amount: price.cents,
         currency,
         status: 'pending',
-        meta: { userId: String(access.userId), companyId: String(companyId), chosenNumber: gate.chosen, offer: 'nomad_traveler', days: TRAVELER_DAYS },
+        meta: { userId: String(access.userId), companyId: String(companyId), chosenNumber: gate.chosen, offer: dataPlan ? 'nomad_traveler_plus' : 'nomad_traveler', days: TRAVELER_DAYS, ...(dataPlan ? { dataPlan } : {}) },
       });
       const returnBase = stripeReturnBase();
       const returnTo = sanitizePaymentReturnUrl(returnUrl, `${returnBase}/`);
@@ -407,7 +426,7 @@ export const paymentCheckoutController = {
         const session = await stripeService.createOneShotCheckoutSession({
           amountCents: price.cents,
           currency,
-          productName: `NOMAD Traveler — ${TRAVELER_DAYS} jours`,
+          productName: dataPlan ? `NOMAD Traveler+ — ${TRAVELER_DAYS} jours + ${dataPlan.gb} Go de data (${dataPlan.destination})` : `NOMAD Traveler — ${TRAVELER_DAYS} jours`,
           successUrl: `${returnBase}/stripe-return.html?${successQuery.toString()}&session_id={CHECKOUT_SESSION_ID}`,
           cancelUrl: `${returnBase}/stripe-cancel.html?paymentId=${payment._id}&returnTo=${encodeURIComponent(returnTo)}`,
           clientReferenceId: payment._id,
@@ -431,6 +450,65 @@ export const paymentCheckoutController = {
     }
   },
 
+  /**
+   * POST /api/nomad/traveler/data/checkout/init { companyId, destination, dataPack, currency, returnUrl? } — NOMAD Traveler « data seule » :
+   * paiement UNIQUE Stripe du pack data (1 Go 7 j, 3 Go 15 j, 10 Go 30 j) + eSIM 2,50, sans numéro ni vérification d'identité.
+   * Prix fixé par le serveur (destination, pack, devise), jamais par la demande. Confirmation : POST /api/payments/checkout/confirm.
+   */
+  async initTravelerDataCheckout(req, res) {
+    try {
+      const { companyId, destination, dataPack, currency: askedCurrency, returnUrl, apiBaseUrl, uiMode } = req.body || {};
+      const embedded = uiMode === 'embedded';
+      if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) return res.status(400).json({ error: 'Valid companyId is required', code: 'INVALID_COMPANY' });
+      const access = await guardCompanyAccess(req, res, companyId, { ownerOnly: true });
+      if (!access) return;
+      const plus = await import('../services/travelerPlus.js');
+      if (!plus.dataSalesOpen()) return res.status(503).json({ error: 'DATA_ORDERS_UNAVAILABLE', code: 'DATA_ORDERS_UNAVAILABLE' });
+      const price = plus.travelerDataPriceFor(askedCurrency || 'EUR', destination, dataPack ?? 1);
+      if (!price) return res.status(400).json({ error: 'DATA_DESTINATION_NOT_AVAILABLE', code: 'DATA_DESTINATION_NOT_AVAILABLE' });
+      if (!stripeService.isConfigured()) return res.status(503).json({ error: 'Stripe not configured', code: 'STRIPE_UNAVAILABLE' });
+      const dataPlan = { destination: price.destination, pack: price.pack, gb: price.gb, days: price.days };
+      const payment = await CompanyPayment.create({
+        companyId: new mongoose.Types.ObjectId(companyId),
+        purpose: 'traveler_data',
+        provider: 'stripe',
+        amount: price.cents,
+        currency: price.currency,
+        status: 'pending',
+        meta: { userId: String(access.userId), companyId: String(companyId), offer: 'nomad_traveler_data', dataPlan },
+      });
+      const returnBase = stripeReturnBase();
+      const returnTo = sanitizePaymentReturnUrl(returnUrl, `${returnBase}/`);
+      const apiBase = ((apiBaseUrl && String(apiBaseUrl)) || publicApiBase()).replace(/\/$/, '');
+      const successQuery = new URLSearchParams({ paymentId: String(payment._id), flow: 'payment', returnTo, apiBase });
+      try {
+        const session = await stripeService.createOneShotCheckoutSession({
+          amountCents: price.cents,
+          currency: price.currency,
+          productName: `NOMAD Traveler — ${price.gb} Go de data, ${price.days} jours (${price.destination}) + eSIM`,
+          successUrl: `${returnBase}/stripe-return.html?${successQuery.toString()}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: `${returnBase}/stripe-cancel.html?paymentId=${payment._id}&returnTo=${encodeURIComponent(returnTo)}`,
+          clientReferenceId: payment._id,
+          customerId: await findCompanyStripeCustomerId(companyId),
+          locale: stripeLocaleFromRequest(req),
+          metadata: { purpose: 'traveler_data', companyId: String(companyId), paymentId: String(payment._id) },
+          uiMode: embedded ? 'embedded' : null,
+        });
+        payment.providerRef = session.id;
+        payment.checkoutUrl = session.url || null;
+        await payment.save();
+        return res.status(201).json({ success: true, paymentId: payment._id, checkoutUrl: session.url || null, ...(embedded ? { clientSecret: session.client_secret } : {}), amount: price.cents, currency: price.currency, provider: 'stripe' });
+      } catch (stripeErr) {
+        await CompanyPayment.findByIdAndDelete(payment._id);
+        console.error('[nomad-traveler-data] Stripe :', stripeErr.message);
+        return res.status(502).json({ error: 'Stripe checkout creation failed', code: 'STRIPE_CHECKOUT_FAILED' });
+      }
+    } catch (error) {
+      console.error('[nomad-traveler/data/checkout/init]', error?.message || error);
+      return res.status(500).json({ error: 'Failed to initialize checkout' });
+    }
+  },
+
   async confirmCheckout(req, res) {
     try {
       const { paymentId, providerRef } = req.body;
@@ -447,11 +525,18 @@ export const paymentCheckoutController = {
       // NOMAD Traveler : issue de l'achat du numéro (faite pendant l'exécution du paiement), comme la confirmation d'abonnement NOMAD.
       const done = async () => {
         let numberPurchase;
+        let dataEsim;
         if (payment.purpose === 'traveler_purchase') {
-          const np = (await CompanyPayment.findById(payment._id).select('meta.numberPurchase').lean())?.meta?.numberPurchase;
+          const meta = (await CompanyPayment.findById(payment._id).select('meta.numberPurchase meta.esim').lean())?.meta;
+          const np = meta?.numberPurchase;
           if (np?.status) numberPurchase = { status: np.status, ...(np.phoneNumber ? { phoneNumber: np.phoneNumber } : {}) };
+          if (meta?.esim?.status) dataEsim = { status: (await import('../services/travelerPlus.js')).publicEsimView(meta.esim)?.status };
         }
-        return res.status(200).json({ success: true, status: payment.status, purpose: payment.purpose, ...(numberPurchase ? { numberPurchase } : {}) });
+        if (payment.purpose === 'traveler_data') {
+          const meta = (await CompanyPayment.findById(payment._id).select('meta.esim').lean())?.meta;
+          dataEsim = { status: meta?.esim?.status ? (await import('../services/travelerPlus.js')).publicEsimView(meta.esim)?.status : 'preparing' };
+        }
+        return res.status(200).json({ success: true, status: payment.status, purpose: payment.purpose, ...(numberPurchase ? { numberPurchase } : {}), ...(dataEsim ? { dataEsim } : {}) });
       };
 
       if (payment.status === 'succeeded') {

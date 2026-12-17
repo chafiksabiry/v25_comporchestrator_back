@@ -276,5 +276,8 @@ export function nomadRate(line, to) {
   return { country, cents: cents === undefined ? null : cents, international: true };
 }
 
-/** Minutes du crédit débitées par minute entamée pour un prix de `cents` la minute (1 pour 0,11). */
-export const nomadFactorFor = (cents) => (cents > NOMAD_MINUTE_CENTS ? Math.round((cents / NOMAD_MINUTE_CENTS) * 10000) / 10000 : 1);
+/**
+ * Minutes du crédit débitées par minute entamée pour un prix de `cents` la minute (1 pour 0,11). `base` : prix de la minute du crédit
+ * qui sert de plancher (0,11 NOMAD et Traveler ; 0,15 EXPAT, 16/12/2026 : même grille, plancher 0,15, voir nomadCredit.intlBaseCentsForTier).
+ */
+export const nomadFactorFor = (cents, base = NOMAD_MINUTE_CENTS) => (cents > base ? Math.round((cents / base) * 10000) / 10000 : 1);

@@ -100,7 +100,10 @@ export async function listPublishedPlans(options = {}, deps = {}) {
         if (!dbPlan.stripePriceId) return null;
 
         let effectivePriceId = dbPlan.stripePriceId;
-        if (stripe.isConfigured()) {
+        // Prix déjà présent dans la liste des prix ACTIFS lue ci-dessus : publié tel quel, sans relecture un par un. Les relectures
+        // parallèles (une par forfait, à chaque visite) dépassaient la limite d'appels Stripe : des forfaits valides disparaissaient au hasard.
+        const listed = stripePrices.some((p) => p.id === effectivePriceId);
+        if (stripe.isConfigured() && !listed) {
           try {
             effectivePriceId = await stripe.resolveSubscriptionPriceId({
               priceId: dbPlan.stripePriceId,
@@ -159,7 +162,7 @@ export async function listPublishedPlans(options = {}, deps = {}) {
           features: displayFeatures,
           marketingFeatures,
           metadata: stripeProduct.metadata || {},
-          /** Palier canonique (nomad_solo, accueil, full_scope, multi_clients) ; anciennes valeurs converties. */
+          /** Palier canonique (nomad_solo, nomad_expat, nomad_traveler, accueil, full_scope, multi_clients) ; anciennes valeurs converties. */
           callcenterTier: callcenterTierFromMetadata(stripeProduct.metadata),
           /** Formule « Secrétariat avec agent IA » (palier accueil + `ai_agent=true`) : distincte de l'Accueil seul (autre prix, autre ligne). */
           ...(() => { const ai = aiAgentFromMetadata(stripeProduct.metadata); return { aiAgent: ai.aiAgent, aiAgentIncludedMinutes: ai.aiAgentIncludedMinutes, aiAgentOverageCentsTtc: ai.aiAgentOverageCentsTtc }; })(),
