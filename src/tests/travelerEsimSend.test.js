@@ -46,3 +46,19 @@ test('refus : eSIM pas prête, limite atteinte, contact invalide, e-mail non con
   assert.throws(() => parseSendRequest({ email: 'a@b.fr' }), { code: 'NAME_REQUIRED' });
   await assert.rejects(sendTravelerEsim({ companyId: 'c1', esimId: 'p1', body: { name: 'A', email: 'a@b.fr' } }, { Payment: fakePayment(ready()), env: {}, sendMail: async () => {} }), { code: 'EMAIL_UNAVAILABLE' });
 });
+
+test('achat sans compte : envoi par la session de paiement, réponse à l’acheteur, filtre invité', async () => {
+  let q;
+  const row = { ...ready(), meta: { ...ready().meta, buyerEmail: 'acheteur@example.com' } };
+  const P = { pushes: [], findOne: (f) => { q = f; return { select: () => ({ lean: async () => row }) }; }, updateOne: async (_q, u) => { P.pushes.push(u.$push['meta.esimSends']); } };
+  let mail;
+  const out = await sendTravelerEsim({ sessionId: 'cs_test_abcdefghijkl', body: { name: 'Léa', email: 'lea@example.com' } }, { Payment: P, env: ENV_MAIL, sendMail: async (m) => { mail = m; } });
+  assert.deepEqual(q, { providerRef: 'cs_test_abcdefghijkl', purpose: 'traveler_data', 'meta.guest': true, status: 'succeeded', 'meta.dataPlan': { $exists: true } });
+  assert.equal(out.to, 'lea@example.com');
+  assert.equal(mail.replyTo.email, 'acheteur@example.com');
+  assert.equal(P.pushes.length, 1);
+});
+
+test('achat sans compte : session inconnue → ESIM_NOT_FOUND', async () => {
+  await assert.rejects(sendTravelerEsim({ sessionId: 'cs_test_inconnue0000', body: { name: 'A', email: 'a@b.fr' } }, { Payment: fakePayment(null), env: ENV_MAIL, sendMail: async () => {} }), { code: 'ESIM_NOT_FOUND' });
+});
