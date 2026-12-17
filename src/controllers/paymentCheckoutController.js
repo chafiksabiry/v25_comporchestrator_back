@@ -401,6 +401,7 @@ export const paymentCheckoutController = {
       let dataPlan = null;
       if (dataDestination) {
         const plus = (await import('../services/travelerPlus.js'));
+        if (!plus.dataSalesOpen()) return res.status(503).json({ error: 'DATA_ORDERS_UNAVAILABLE', code: 'DATA_ORDERS_UNAVAILABLE' });
         const p = plus.travelerPlusPriceFor(gate.chosen.country, dataDestination, dataPack ?? 1);
         if (!p) return res.status(400).json({ error: 'DATA_DESTINATION_NOT_AVAILABLE', code: 'DATA_DESTINATION_NOT_AVAILABLE' });
         price = { cents: p.cents, currency: p.currency };
@@ -462,6 +463,7 @@ export const paymentCheckoutController = {
       const access = await guardCompanyAccess(req, res, companyId, { ownerOnly: true });
       if (!access) return;
       const plus = await import('../services/travelerPlus.js');
+      if (!plus.dataSalesOpen()) return res.status(503).json({ error: 'DATA_ORDERS_UNAVAILABLE', code: 'DATA_ORDERS_UNAVAILABLE' });
       const price = plus.travelerDataPriceFor(askedCurrency || 'EUR', destination, dataPack ?? 1);
       if (!price) return res.status(400).json({ error: 'DATA_DESTINATION_NOT_AVAILABLE', code: 'DATA_DESTINATION_NOT_AVAILABLE' });
       if (!stripeService.isConfigured()) return res.status(503).json({ error: 'Stripe not configured', code: 'STRIPE_UNAVAILABLE' });
