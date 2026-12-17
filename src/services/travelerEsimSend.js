@@ -23,15 +23,22 @@ const place = (code, lang) => { try { return new Intl.DisplayNames([lang], { typ
 const TEXT = {
   fr: {
     subject: 'Votre eSIM HARX NOMAD Traveler',
-    body: (n, p, e) => `Bonjour ${n},\n\nVoici votre eSIM HARX NOMAD Traveler : ${p.gb} Go de data mobile pendant ${p.days} jours${e.where ? `, ${e.where}` : ''}.\n\nSur iPhone, ouvrez ce lien sur le téléphone qui part en voyage :\n${e.ios}\n\nSur un autre téléphone, scannez le QR code :\n${e.qr || '-'}\n\nCode d'activation, à saisir à la main si besoin :\n${e.ac}\n\nArrivé à destination : choisissez cette eSIM pour les données mobiles et activez l'itinérance des données pour elle.`,
+    body: (n, p, e) => `Bonjour${n ? ` ${n}` : ''},\n\nVoici votre eSIM HARX NOMAD Traveler : ${p.gb} Go de data mobile pendant ${p.days} jours${e.where ? `, ${e.where}` : ''}.\n\nSur iPhone, ouvrez ce lien sur le téléphone qui part en voyage :\n${e.ios}\n\nSur un autre téléphone, scannez le QR code :\n${e.qr || '-'}\n\nCode d'activation, à saisir à la main si besoin :\n${e.ac}\n\nArrivé à destination : choisissez cette eSIM pour les données mobiles et activez l'itinérance des données pour elle.`,
     sms: (n, p, e) => `${n}, votre eSIM HARX (${p.gb} Go, ${p.days} j${e.where ? `, ${e.where}` : ''}). iPhone : ${e.ios} Autre telephone, code : ${e.ac}`,
   },
   en: {
     subject: 'Your HARX NOMAD Traveler eSIM',
-    body: (n, p, e) => `Hi ${n},\n\nHere is your HARX NOMAD Traveler eSIM: ${p.gb} GB of mobile data for ${p.days} days${e.where ? `, ${e.where}` : ''}.\n\nOn an iPhone, open this link on the phone you're travelling with:\n${e.ios}\n\nOn another phone, scan the QR code:\n${e.qr || '-'}\n\nActivation code, to type in if needed:\n${e.ac}\n\nWhen you arrive: pick this eSIM for mobile data and turn on data roaming for it.`,
+    body: (n, p, e) => `Hi${n ? ` ${n}` : ''},\n\nHere is your HARX NOMAD Traveler eSIM: ${p.gb} GB of mobile data for ${p.days} days${e.where ? `, ${e.where}` : ''}.\n\nOn an iPhone, open this link on the phone you're travelling with:\n${e.ios}\n\nOn another phone, scan the QR code:\n${e.qr || '-'}\n\nActivation code, to type in if needed:\n${e.ac}\n\nWhen you arrive: pick this eSIM for mobile data and turn on data roaming for it.`,
     sms: (n, p, e) => `${n}, your HARX eSIM (${p.gb} GB, ${p.days} days${e.where ? `, ${e.where}` : ''}). iPhone: ${e.ios} Other phone, code: ${e.ac}`,
   },
 };
+
+/** Texte de l'e-mail d'une eSIM prête (proche ou acheteur sans compte) : objet et corps, en français ou en anglais. */
+export function esimMessage({ name = null, plan, esim, lang = 'fr' }) {
+  const L = TEXT[String(lang).slice(0, 2)] || TEXT.fr;
+  const extra = { ios: iosUrl(esim.ac), qr: esim.qrCodeUrl || '', ac: esim.ac, where: esim.destination || plan?.destination ? place(esim.destination || plan.destination, String(lang).slice(0, 2) === 'en' ? 'en' : 'fr') : '' };
+  return { subject: L.subject, text: L.body(name, plan, extra) };
+}
 
 /** Vérifie et normalise la demande : { name, channel: 'email'|'sms', to }. */
 export function parseSendRequest(body = {}) {
@@ -47,10 +54,17 @@ export function parseSendRequest(body = {}) {
   return { name, channel: 'sms', to };
 }
 
-export async function sendTravelerEsim({ companyId, esimId, body, lang = 'fr', replyTo = null }, deps = {}) {
+/**
+ * Envoi à un proche : depuis le compte (companyId + esimId), ou depuis la page d'un achat sans compte (sessionId : identifiant secret de
+ * la session de paiement Stripe, le même qui donne accès au QR code ; maquette validée le 17/12/2026).
+ */
+export async function sendTravelerEsim({ companyId, esimId, sessionId = null, body, lang = 'fr', replyTo = null }, deps = {}) {
   const Payment = deps.Payment || CompanyPayment;
   const req = parseSendRequest(body);
-  const row = await Payment.findOne({ _id: esimId, companyId, status: 'succeeded', 'meta.dataPlan': { $exists: true } }).select('meta.dataPlan meta.esim meta.esimSends').lean();
+  const filter = sessionId
+    ? { providerRef: String(sessionId), purpose: 'traveler_data', 'meta.guest': true, status: 'succeeded', 'meta.dataPlan': { $exists: true } }
+    : { _id: esimId, companyId, status: 'succeeded', 'meta.dataPlan': { $exists: true } };
+  const row = await Payment.findOne(filter).select('meta.dataPlan meta.esim meta.esimSends meta.buyerEmail').lean();
   if (!row) throw new EsimSendError('ESIM_NOT_FOUND', 404);
   const esim = row.meta?.esim;
   if (esim?.status !== 'ready' || !esim.ac) throw new EsimSendError('ESIM_NOT_READY', 409);
@@ -64,7 +78,7 @@ export async function sendTravelerEsim({ companyId, esimId, body, lang = 'fr', r
     const env = deps.env || process.env;
     if (!isEmailConfigured(env)) throw new EsimSendError('EMAIL_UNAVAILABLE', 503);
     const from = senderEmail(env);
-    await (deps.sendMail || sendMail)(buildPayload({ senderEmail: from, centerName: 'HARX NOMAD', replyTo: { email: replyTo || from, name: 'HARX NOMAD' }, to: [req.to], subject: L.subject, text: L.body(req.name, plan, extra), harxFooter: false }));
+    await (deps.sendMail || sendMail)(buildPayload({ senderEmail: from, centerName: 'HARX NOMAD', replyTo: { email: replyTo || row.meta?.buyerEmail || from, name: 'HARX NOMAD' }, to: [req.to], subject: L.subject, text: L.body(req.name, plan, extra), harxFooter: false }));
   } else {
     const cfg = appLinkSmsConfig(deps.env || process.env);
     const ok = (/^MG[0-9a-f]{32}$/i.test(cfg.messagingServiceSid) || isSmsSender(cfg.smsFrom)) && /^AC[0-9a-f]{32}$/i.test(cfg.accountSid) && Boolean(cfg.authToken);
