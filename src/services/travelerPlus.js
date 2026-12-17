@@ -68,6 +68,10 @@ export const maxDataCostUsd = (destination, packIndex) => {
 };
 
 const ordersEnabled = (env = process.env) => String(env.ESIM_ORDERS_ENABLED || '').toLowerCase() === 'true';
+
+/** Vente de data ouverte seulement si l'eSIM peut vraiment être commandée (clés eSIM Access + ESIM_ORDERS_ENABLED=true) : jamais de paiement sans eSIM. */
+export const dataSalesOpen = (env = process.env) => ordersEnabled(env)
+  && Boolean(String(env.ESIMACCESS_ACCESS_CODE || '').trim() && String(env.ESIMACCESS_SECRET_KEY || '').trim());
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
