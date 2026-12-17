@@ -114,3 +114,22 @@ test('paiement : société obligatoire, sauf achat sans compte', () => {
   assert.ok(new CompanyPayment({ ...base, meta: {} }).validateSync()?.errors?.companyId);
   assert.equal(new CompanyPayment({ ...base, meta: { guest: true } }).validateSync(), undefined);
 });
+
+test('finalisation sans dépendance injectée : la session est lue avec le client Stripe partagé (plus d’erreur retrieveSession)', async () => {
+  const { __setStripeClientForTests } = await import('../services/stripeService.js');
+  let asked = null;
+  __setStripeClientForTests({ checkout: { sessions: { retrieve: async (id) => { asked = id; return { customer_details: { email: 'Ali@Example.com' } }; } } } });
+  try {
+    const row = guestRow(); delete row.meta.buyerEmail; row.providerRef = 'cs_test_x';
+    const P = fakeStore(row);
+    const email = await finalizeGuestPayment(row, { Payment: P, env: ENV_MAIL, noRetry: true, findUserByEmail: async () => null, sendMail: async () => {} });
+    assert.equal(asked, 'cs_test_x');
+    assert.equal(email, 'ali@example.com');
+  } finally { __setStripeClientForTests(null); }
+});
+
+test('vue publique : adresse absente du paiement relue chez Stripe, puis masquée', async () => {
+  const row = guestRow(); delete row.meta.buyerEmail; row.providerRef = 'cs_test_y'; row.meta.buyerMail = { sentAt: new Date() };
+  const v = await guestSessionView(row, { Payment: fakeStore(row), findUserByEmail: async () => null, retrieveSession: async () => ({ customer_details: { email: 'sam@example.com' } }) });
+  assert.equal(v.emailMasked, 's***@example.com');
+});

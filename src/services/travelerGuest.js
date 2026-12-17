@@ -34,7 +34,8 @@ const defaultDeps = () => ({
   Payment: CompanyPayment,
   findUserByEmail: (email) => users().findOne({ email: norm(email) }, { projection: { _id: 1, isVerified: 1, email: 1 } }),
   findUserById: (id) => (mongoose.Types.ObjectId.isValid(String(id)) ? users().findOne({ _id: new mongoose.Types.ObjectId(String(id)) }, { projection: { email: 1, isVerified: 1 } }) : null),
-  retrieveSession: async (id) => (await import('./stripeService.js')).default.retrieveSession(id),
+  // stripeService n'a pas d'export par défaut : la session se lit avec le client Stripe partagé.
+  retrieveSession: async (id) => (await import('./stripeService.js')).stripeClient().checkout.sessions.retrieve(String(id)),
   sendMail,
   env: process.env,
   client: null,
@@ -89,16 +90,22 @@ export async function sendBuyerEsim(paymentId, deps = {}) {
   }
 }
 
-/** Après la commande de l'eSIM d'un achat sans compte : e-mail de l'acheteur lu chez Stripe, puis envoi de l'eSIM (ou nouvel essai plus tard). */
-export async function finalizeGuestPayment(payment, deps = {}) {
-  const d = { ...defaultDeps(), ...deps };
-  if (payment?.meta?.guest !== true) return null;
-  let email = norm(payment.meta.buyerEmail);
-  if (!email && payment.providerRef) {
+/** E-mail de l'acheteur : celui du paiement, sinon lu sur la session Stripe et enregistré. */
+async function buyerEmailOf(payment, d) {
+  let email = norm(payment?.meta?.buyerEmail);
+  if (!email && payment?.providerRef) {
     const session = await d.retrieveSession(payment.providerRef);
     email = norm(session?.customer_details?.email || session?.customer_email);
     if (email) await d.Payment.updateOne({ _id: payment._id }, { $set: { 'meta.buyerEmail': email } });
   }
+  return email;
+}
+
+/** Après la commande de l'eSIM d'un achat sans compte : e-mail de l'acheteur lu chez Stripe, puis envoi de l'eSIM (ou nouvel essai plus tard). */
+export async function finalizeGuestPayment(payment, deps = {}) {
+  const d = { ...defaultDeps(), ...deps };
+  if (payment?.meta?.guest !== true) return null;
+  const email = await buyerEmailOf(payment, d);
   if (!email) { console.warn(`${TAG} paiement ${payment._id} : aucune adresse e-mail sur la session Stripe`); return null; }
   const sent = await sendBuyerEsim(payment._id, d);
   // eSIM pas encore prête : nouveaux essais pendant 10 minutes (la page de l'acheteur relance aussi l'envoi à chaque lecture).
@@ -116,7 +123,8 @@ export async function finalizeGuestPayment(payment, deps = {}) {
 /** Vue publique d'un achat sans compte, lue avec l'identifiant (secret) de la session de paiement Stripe. */
 export async function guestSessionView(row, deps = {}) {
   const d = { ...defaultDeps(), ...deps };
-  const email = norm(row?.meta?.buyerEmail);
+  // Adresse absente (lecture Stripe en échec au paiement) : nouvelle lecture ici, puis envoi.
+  const email = await buyerEmailOf(row, d).catch((e) => { console.warn(`${TAG} paiement ${row?._id} : e-mail Stripe illisible (${e?.message || e})`); return ''; });
   const esim = (await refreshOrderedEsim(row, d)) || row.meta?.esim;
   if (email && esim?.status === 'ready' && !row.meta?.buyerMail?.sentAt) await sendBuyerEsim(row._id, d).catch(() => false);
   const plan = row.meta?.dataPlan || {};
