@@ -30,6 +30,7 @@ import { normalizeOutboundDestination, maxSecondsForBalance } from './browserOut
 import { graceLimitSeconds } from './minutesGrace.js';
 import { loadTools, mergedTools } from './secretariatTools.js';
 import { publicApiBase, publicOrigin } from './twilioSignature.js';
+import { loadCompanyProfile } from './aiCompanyProfile.js';
 
 /**
  * Pilote agent IA entrant (recette) : routage Twilio, repli, outils de l'IA et compte rendu de fin d'appel.
@@ -209,6 +210,7 @@ export async function tryAiInbound({ line, to, from, callSid, lineBusy = false, 
       : [];
     // Apprentissage : seules les réponses VALIDÉES par le titulaire sont envoyées à l'agent (jamais les propositions).
     const learned = await AiLearnedAnswer.find({ companyId: oid(companyId), active: true }).sort({ updatedAt: -1 }).limit(40).lean().catch(() => []);
+    const companyProfile = await loadCompanyProfile(companyId, short);
     const dashApi = resolveDashCallsApi(deps.env);
     if (!dashApi) throw new Error('dash_calls URL not configured');
     const body = {
@@ -218,6 +220,7 @@ export async function tryAiInbound({ line, to, from, callSid, lineBusy = false, 
       maxCallSeconds, announcement: { mode, text }, provider, record: recorded, timeZone: settings.businessHours.timeZone,
       orchestratorUrl: apiBase,
       learnedAnswers: toInjected(learned), learning: settings.learning.enabled,
+      companyProfile,
     };
     const timeoutMs = Math.min(10000, Math.max(1000, int(deps.env.AI_INBOUND_SESSION_TIMEOUT_MS, 5000)));
     const controller = new AbortController();
