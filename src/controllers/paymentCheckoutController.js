@@ -509,6 +509,90 @@ export const paymentCheckoutController = {
     }
   },
 
+  /**
+   * POST /api/nomad/traveler/data/checkout/guest-init { destination, dataPack, currency, returnUrl, locale } — achat de data SANS compte
+   * (maquette validée le 17/12/2026) : aucune donnée personnelle sur la page publique, l'e-mail est saisi chez Stripe. Retour de Stripe :
+   * returnUrl + session={CHECKOUT_SESSION_ID} ; la page lit l'eSIM avec GET /data/session/:sessionId (confirmation comprise).
+   */
+  async initTravelerDataGuestCheckout(req, res) {
+    try {
+      const { destination, dataPack, currency: askedCurrency, returnUrl, locale } = req.body || {};
+      const plus = await import('../services/travelerPlus.js');
+      if (!plus.dataSalesOpen()) return res.status(503).json({ error: 'DATA_ORDERS_UNAVAILABLE', code: 'DATA_ORDERS_UNAVAILABLE' });
+      const price = plus.travelerDataPriceFor(askedCurrency || 'EUR', destination, dataPack ?? 1);
+      if (!price) return res.status(400).json({ error: 'DATA_DESTINATION_NOT_AVAILABLE', code: 'DATA_DESTINATION_NOT_AVAILABLE' });
+      if (!stripeService.isConfigured()) return res.status(503).json({ error: 'Stripe not configured', code: 'STRIPE_UNAVAILABLE' });
+      const returnTo = sanitizePaymentReturnUrl(returnUrl, null);
+      if (!returnTo) return res.status(400).json({ error: 'INVALID_RETURN_URL', code: 'INVALID_RETURN_URL' });
+      const lang = String(locale || '').slice(0, 2).toLowerCase() === 'en' ? 'en' : 'fr';
+      const dataPlan = { destination: price.destination, pack: price.pack, gb: price.gb, days: price.days };
+      const payment = await CompanyPayment.create({
+        purpose: 'traveler_data',
+        provider: 'stripe',
+        amount: price.cents,
+        currency: price.currency,
+        status: 'pending',
+        meta: { guest: true, offer: 'nomad_traveler_data', dataPlan, lang },
+      });
+      const sep = returnTo.includes('?') ? '&' : '?';
+      try {
+        const session = await stripeService.createOneShotCheckoutSession({
+          amountCents: price.cents,
+          currency: price.currency,
+          productName: `NOMAD Traveler — ${price.gb} Go de data, ${price.days} jours (${price.destination}) + eSIM`,
+          successUrl: `${returnTo}${sep}session={CHECKOUT_SESSION_ID}`,
+          cancelUrl: returnTo.replace(/([?&])vue=esim&?/, '$1').replace(/[?&]$/, ''),
+          clientReferenceId: payment._id,
+          locale: stripeLocaleFromRequest(req),
+          metadata: { purpose: 'traveler_data', paymentId: String(payment._id), guest: 'true' },
+        });
+        payment.providerRef = session.id;
+        payment.checkoutUrl = session.url || null;
+        await payment.save();
+        return res.status(201).json({ success: true, checkoutUrl: session.url || null, amount: price.cents, currency: price.currency, provider: 'stripe' });
+      } catch (stripeErr) {
+        await CompanyPayment.findByIdAndDelete(payment._id);
+        console.error('[nomad-traveler-data/guest] Stripe :', stripeErr.message);
+        return res.status(502).json({ error: 'Stripe checkout creation failed', code: 'STRIPE_CHECKOUT_FAILED' });
+      }
+    } catch (error) {
+      console.error('[nomad-traveler/data/checkout/guest-init]', error?.message || error);
+      return res.status(500).json({ error: 'Failed to initialize checkout' });
+    }
+  },
+
+  /**
+   * GET /api/nomad/traveler/data/session/:sessionId — achat sans compte : confirme le paiement auprès de Stripe (même contrôles que
+   * /payments/checkout/confirm), puis renvoie l'eSIM (statut, code d'installation quand elle est prête), l'e-mail masqué et s'il existe
+   * déjà un compte à cette adresse. L'identifiant de session Stripe est secret : seul l'acheteur l'a (adresse de retour de Stripe).
+   */
+  async guestDataSession(req, res) {
+    try {
+      const sessionId = String(req.params.sessionId || '');
+      if (!/^cs_(test|live)_[A-Za-z0-9]{10,200}$/.test(sessionId)) return res.status(404).json({ error: 'SESSION_NOT_FOUND', code: 'SESSION_NOT_FOUND' });
+      let payment = await CompanyPayment.findOne({ providerRef: sessionId, purpose: 'traveler_data', 'meta.guest': true });
+      if (!payment) return res.status(404).json({ error: 'SESSION_NOT_FOUND', code: 'SESSION_NOT_FOUND' });
+      res.set('Cache-Control', 'no-store');
+      if (payment.status === 'pending') {
+        const session = await stripeService.retrieveSession(sessionId);
+        if (session.payment_status !== 'paid') return res.status(202).json({ status: 'pending' });
+        if (stripeSessionMismatch(session, payment)) {
+          console.warn(`[nomad-traveler-data/guest] session Stripe refusée pour le paiement ${payment._id}`);
+          return res.status(409).json({ error: 'Stripe session does not match this payment' });
+        }
+        const email = String(session.customer_details?.email || session.customer_email || '').trim().toLowerCase();
+        payment = await CompanyPayment.findOneAndUpdate({ _id: payment._id, status: 'pending' }, { $set: { status: 'succeeded', ...(email ? { 'meta.buyerEmail': email } : {}) } }, { new: true }) || await CompanyPayment.findById(payment._id);
+      }
+      if (payment.status !== 'succeeded') return res.status(409).json({ error: `Payment is ${payment.status}` });
+      await fulfillCompanyPaymentOnce(payment);
+      const { guestSessionView } = await import('../services/travelerGuest.js');
+      return res.json(await guestSessionView(await CompanyPayment.findById(payment._id).lean()));
+    } catch (error) {
+      console.error('[nomad-traveler/data/session]', error?.message || error);
+      return res.status(500).json({ error: 'TRAVELER_ERROR', code: 'TRAVELER_ERROR' });
+    }
+  },
+
   async confirmCheckout(req, res) {
     try {
       const { paymentId, providerRef } = req.body;

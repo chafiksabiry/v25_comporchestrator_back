@@ -23,15 +23,22 @@ const place = (code, lang) => { try { return new Intl.DisplayNames([lang], { typ
 const TEXT = {
   fr: {
     subject: 'Votre eSIM HARX NOMAD Traveler',
-    body: (n, p, e) => `Bonjour ${n},\n\nVoici votre eSIM HARX NOMAD Traveler : ${p.gb} Go de data mobile pendant ${p.days} jours${e.where ? `, ${e.where}` : ''}.\n\nSur iPhone, ouvrez ce lien sur le téléphone qui part en voyage :\n${e.ios}\n\nSur un autre téléphone, scannez le QR code :\n${e.qr || '-'}\n\nCode d'activation, à saisir à la main si besoin :\n${e.ac}\n\nArrivé à destination : choisissez cette eSIM pour les données mobiles et activez l'itinérance des données pour elle.`,
+    body: (n, p, e) => `Bonjour${n ? ` ${n}` : ''},\n\nVoici votre eSIM HARX NOMAD Traveler : ${p.gb} Go de data mobile pendant ${p.days} jours${e.where ? `, ${e.where}` : ''}.\n\nSur iPhone, ouvrez ce lien sur le téléphone qui part en voyage :\n${e.ios}\n\nSur un autre téléphone, scannez le QR code :\n${e.qr || '-'}\n\nCode d'activation, à saisir à la main si besoin :\n${e.ac}\n\nArrivé à destination : choisissez cette eSIM pour les données mobiles et activez l'itinérance des données pour elle.`,
     sms: (n, p, e) => `${n}, votre eSIM HARX (${p.gb} Go, ${p.days} j${e.where ? `, ${e.where}` : ''}). iPhone : ${e.ios} Autre telephone, code : ${e.ac}`,
   },
   en: {
     subject: 'Your HARX NOMAD Traveler eSIM',
-    body: (n, p, e) => `Hi ${n},\n\nHere is your HARX NOMAD Traveler eSIM: ${p.gb} GB of mobile data for ${p.days} days${e.where ? `, ${e.where}` : ''}.\n\nOn an iPhone, open this link on the phone you're travelling with:\n${e.ios}\n\nOn another phone, scan the QR code:\n${e.qr || '-'}\n\nActivation code, to type in if needed:\n${e.ac}\n\nWhen you arrive: pick this eSIM for mobile data and turn on data roaming for it.`,
+    body: (n, p, e) => `Hi${n ? ` ${n}` : ''},\n\nHere is your HARX NOMAD Traveler eSIM: ${p.gb} GB of mobile data for ${p.days} days${e.where ? `, ${e.where}` : ''}.\n\nOn an iPhone, open this link on the phone you're travelling with:\n${e.ios}\n\nOn another phone, scan the QR code:\n${e.qr || '-'}\n\nActivation code, to type in if needed:\n${e.ac}\n\nWhen you arrive: pick this eSIM for mobile data and turn on data roaming for it.`,
     sms: (n, p, e) => `${n}, your HARX eSIM (${p.gb} GB, ${p.days} days${e.where ? `, ${e.where}` : ''}). iPhone: ${e.ios} Other phone, code: ${e.ac}`,
   },
 };
+
+/** Texte de l'e-mail d'une eSIM prête (proche ou acheteur sans compte) : objet et corps, en français ou en anglais. */
+export function esimMessage({ name = null, plan, esim, lang = 'fr' }) {
+  const L = TEXT[String(lang).slice(0, 2)] || TEXT.fr;
+  const extra = { ios: iosUrl(esim.ac), qr: esim.qrCodeUrl || '', ac: esim.ac, where: esim.destination || plan?.destination ? place(esim.destination || plan.destination, String(lang).slice(0, 2) === 'en' ? 'en' : 'fr') : '' };
+  return { subject: L.subject, text: L.body(name, plan, extra) };
+}
 
 /** Vérifie et normalise la demande : { name, channel: 'email'|'sms', to }. */
 export function parseSendRequest(body = {}) {
