@@ -116,3 +116,11 @@ test('data seule : prix du pack + eSIM 2,99 dans la devise choisie, montant cont
   assert.equal(r.esim.status, 'waiting_activation');
   await assert.rejects(plus.fulfillTravelerData({ ...pay, amount: 100 }, { CompanyPayment: memoryPayments(pay), ordersEnabled: false }), /TRAVELER_DATA_AMOUNT_MISMATCH/);
 });
+
+test('vente de data fermée tant que l\'eSIM ne peut pas être commandée (clés + ESIM_ORDERS_ENABLED)', async () => {
+  const { dataSalesOpen } = await import('../services/travelerPlus.js');
+  assert.equal(dataSalesOpen({}), false);
+  assert.equal(dataSalesOpen({ ESIM_ORDERS_ENABLED: 'true' }), false);
+  assert.equal(dataSalesOpen({ ESIMACCESS_ACCESS_CODE: 'a', ESIMACCESS_SECRET_KEY: 'b' }), false);
+  assert.equal(dataSalesOpen({ ESIM_ORDERS_ENABLED: 'true', ESIMACCESS_ACCESS_CODE: 'a', ESIMACCESS_SECRET_KEY: 'b' }), true);
+});
