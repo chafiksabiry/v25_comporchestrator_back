@@ -24,7 +24,7 @@ import { TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TR
 import CompanyPayment from '../models/CompanyPayment.js';
 import { DATA_PRICES } from '../services/travelerDataPrices.js';
 import { sendTravelerEsim, EsimSendError } from '../services/travelerEsimSend.js';
-import { claimGuestEsims } from '../services/travelerGuest.js';
+import { claimGuestEsims, maskEmail } from '../services/travelerGuest.js';
 import { createRateLimiter } from '../integrations/rateLimit.js';
 import { DATA_PACKS, ESIM_FEE_CENTS, ESIM_FEE_BY_CURRENCY, NUMBER_PART_CENTS, publicEsimView } from '../services/travelerPlus.js';
 
@@ -86,6 +86,18 @@ const limited = (req, res, next) => {
 };
 router.post('/data/checkout/guest-init', limited, express.json({ limit: '5kb' }), (req, res) => paymentCheckoutController.initTravelerDataGuestCheckout(req, res));
 router.get('/data/session/:sessionId', limited, (req, res) => paymentCheckoutController.guestDataSession(req, res));
+// Achat sans compte : envoi à un proche depuis la page de l'eSIM (même secret que la lecture ; 5 envois au plus par eSIM).
+router.post('/data/session/:sessionId/send', limited, express.json({ limit: '5kb' }), async (req, res) => {
+  try {
+    const sessionId = String(req.params.sessionId || '');
+    if (!/^cs_(test|live)_[A-Za-z0-9]{10,200}$/.test(sessionId)) return res.status(404).json({ error: 'ESIM_NOT_FOUND', code: 'ESIM_NOT_FOUND' });
+    const sentTo = await sendTravelerEsim({ sessionId, body: req.body || {}, lang: req.body?.lang });
+    return res.json({ sentTo: { name: sentTo.name, to: sentTo.to.includes('@') ? maskEmail(sentTo.to) : sentTo.to } });
+  } catch (e) {
+    if (e instanceof EsimSendError) return res.status(e.status).json({ error: e.code, code: e.code });
+    return sendError(res, e);
+  }
+});
 router.get('/data', authenticate, owner, async (req, res) => {
   try {
     // Achats sans compte de l'adresse vérifiée du compte : rattachés à sa société avant la liste (17/12/2026).

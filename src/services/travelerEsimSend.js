@@ -54,10 +54,17 @@ export function parseSendRequest(body = {}) {
   return { name, channel: 'sms', to };
 }
 
-export async function sendTravelerEsim({ companyId, esimId, body, lang = 'fr', replyTo = null }, deps = {}) {
+/**
+ * Envoi à un proche : depuis le compte (companyId + esimId), ou depuis la page d'un achat sans compte (sessionId : identifiant secret de
+ * la session de paiement Stripe, le même qui donne accès au QR code ; maquette validée le 17/12/2026).
+ */
+export async function sendTravelerEsim({ companyId, esimId, sessionId = null, body, lang = 'fr', replyTo = null }, deps = {}) {
   const Payment = deps.Payment || CompanyPayment;
   const req = parseSendRequest(body);
-  const row = await Payment.findOne({ _id: esimId, companyId, status: 'succeeded', 'meta.dataPlan': { $exists: true } }).select('meta.dataPlan meta.esim meta.esimSends').lean();
+  const filter = sessionId
+    ? { providerRef: String(sessionId), purpose: 'traveler_data', 'meta.guest': true, status: 'succeeded', 'meta.dataPlan': { $exists: true } }
+    : { _id: esimId, companyId, status: 'succeeded', 'meta.dataPlan': { $exists: true } };
+  const row = await Payment.findOne(filter).select('meta.dataPlan meta.esim meta.esimSends meta.buyerEmail').lean();
   if (!row) throw new EsimSendError('ESIM_NOT_FOUND', 404);
   const esim = row.meta?.esim;
   if (esim?.status !== 'ready' || !esim.ac) throw new EsimSendError('ESIM_NOT_READY', 409);
@@ -71,7 +78,7 @@ export async function sendTravelerEsim({ companyId, esimId, body, lang = 'fr', r
     const env = deps.env || process.env;
     if (!isEmailConfigured(env)) throw new EsimSendError('EMAIL_UNAVAILABLE', 503);
     const from = senderEmail(env);
-    await (deps.sendMail || sendMail)(buildPayload({ senderEmail: from, centerName: 'HARX NOMAD', replyTo: { email: replyTo || from, name: 'HARX NOMAD' }, to: [req.to], subject: L.subject, text: L.body(req.name, plan, extra), harxFooter: false }));
+    await (deps.sendMail || sendMail)(buildPayload({ senderEmail: from, centerName: 'HARX NOMAD', replyTo: { email: replyTo || row.meta?.buyerEmail || from, name: 'HARX NOMAD' }, to: [req.to], subject: L.subject, text: L.body(req.name, plan, extra), harxFooter: false }));
   } else {
     const cfg = appLinkSmsConfig(deps.env || process.env);
     const ok = (/^MG[0-9a-f]{32}$/i.test(cfg.messagingServiceSid) || isSmsSender(cfg.smsFrom)) && /^AC[0-9a-f]{32}$/i.test(cfg.accountSid) && Boolean(cfg.authToken);

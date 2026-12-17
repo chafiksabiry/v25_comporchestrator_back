@@ -129,7 +129,8 @@ export async function guestSessionView(row, deps = {}) {
   if (email && esim?.status === 'ready' && !row.meta?.buyerMail?.sentAt) await sendBuyerEsim(row._id, d).catch(() => false);
   const plan = row.meta?.dataPlan || {};
   const view = publicEsimView(esim, plan) || { status: 'preparing', destination: plan.destination || null, gb: plan.gb, days: plan.days };
-  return { emailMasked: maskEmail(email), hasAccount: email ? Boolean(await d.findUserByEmail(email)) : false, esim: { id: String(row._id), boughtAt: row.createdAt, ...view } };
+  const last = (row.meta?.esimSends || []).at(-1);
+  return { emailMasked: maskEmail(email), sentTo: last ? { name: last.name, to: last.channel === 'email' ? maskEmail(last.to) : last.to.replace(/\d(?=\d{2})/g, '•') } : null, hasAccount: email ? Boolean(await d.findUserByEmail(email)) : false, esim: { id: String(row._id), boughtAt: row.createdAt, ...view } };
 }
 
 /** Achats sans compte de l'adresse VÉRIFIÉE du compte : rattachés à sa société (une fois), pour les retrouver et les envoyer à un proche. */
