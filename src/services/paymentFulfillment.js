@@ -176,7 +176,11 @@ export async function fulfillCompanyPaymentOnce(payment) {
     // NOMAD Traveler (paiement unique) : abonnement local de 21 jours, 30 minutes incluses, achat du numéro choisi.
     else if (payment.purpose === 'traveler_purchase') result = await (await import('./nomadTraveler.js')).fulfillTravelerPurchase(payment);
     // NOMAD Traveler data seule (16/12/2026) : commande de l'eSIM du pack payé (montant contrôlé), sans numéro.
-    else if (payment.purpose === 'traveler_data') result = await (await import('./travelerPlus.js')).fulfillTravelerData(payment);
+    else if (payment.purpose === 'traveler_data') {
+      result = await (await import('./travelerPlus.js')).fulfillTravelerData(payment);
+      // Achat sans compte : e-mail de l'acheteur lu chez Stripe, eSIM envoyée à cette adresse (jamais bloquant pour le paiement).
+      if (payment.meta?.guest === true) await (await import('./travelerGuest.js')).finalizeGuestPayment(payment).catch((e) => console.error('[traveler-guest]', e?.message || e));
+    }
     else {
       await CompanyPayment.updateOne({ _id: payment._id }, { $unset: { fulfillClaimedAt: 1 } });
       return { fulfilled: false, skipped: true, reason: `unknown purpose ${payment.purpose}` };

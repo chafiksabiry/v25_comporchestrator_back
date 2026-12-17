@@ -6,6 +6,8 @@
  *  - GET  /numbers?country=US|CA|GB|FR  titulaire : numéros proposés ;
  *  - POST /checkout/init            titulaire : paiement unique Stripe (confirmation : /api/payments/checkout/confirm) ;
  *  - POST /data/checkout/init       titulaire : data seule (pack + eSIM), paiement unique Stripe ;
+ *  - POST /data/checkout/guest-init public : achat de data sans compte (e-mail saisi chez Stripe) ;
+ *  - GET  /data/session/:sessionId  public (session Stripe secrète) : eSIM de l'achat sans compte ;
  *  - GET  /data                     titulaire : eSIM achetées (statut, code d’installation, dernier envoi à un proche) ;
  *  - POST /data/:id/send            titulaire : envoi de l'eSIM à un proche (nom + e-mail ou mobile) ;
  *  - POST /admin/:companyId/review  admin HARX (JWT `typeUser === 'admin'`) : approved / rejected.
@@ -22,6 +24,8 @@ import { TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TR
 import CompanyPayment from '../models/CompanyPayment.js';
 import { DATA_PRICES } from '../services/travelerDataPrices.js';
 import { sendTravelerEsim, EsimSendError } from '../services/travelerEsimSend.js';
+import { claimGuestEsims } from '../services/travelerGuest.js';
+import { createRateLimiter } from '../integrations/rateLimit.js';
 import { DATA_PACKS, ESIM_FEE_CENTS, ESIM_FEE_BY_CURRENCY, NUMBER_PART_CENTS, publicEsimView } from '../services/travelerPlus.js';
 
 const router = express.Router();
@@ -73,8 +77,19 @@ router.post('/checkout/init', authenticate, (req, res) => paymentCheckoutControl
 
 // Traveler data seule (16/12/2026) : paiement du pack data + eSIM, et liste des eSIM du titulaire (statut, code d'installation).
 router.post('/data/checkout/init', authenticate, (req, res) => paymentCheckoutController.initTravelerDataCheckout(req, res));
+// Achat sans compte (maquette validée le 17/12/2026) : paiement direct (e-mail saisi chez Stripe), puis eSIM lue avec la session de paiement.
+const guestLimit = createRateLimiter({ limit: 20, windowMs: 60_000 });
+const limited = (req, res, next) => {
+  const r = guestLimit.check(String(req.ip || req.headers['x-forwarded-for'] || 'anon'));
+  if (!r.ok) { res.set('Retry-After', String(r.retryAfterSeconds)); return res.status(429).json({ error: 'TOO_MANY_REQUESTS', code: 'TOO_MANY_REQUESTS' }); }
+  return next();
+};
+router.post('/data/checkout/guest-init', limited, express.json({ limit: '5kb' }), (req, res) => paymentCheckoutController.initTravelerDataGuestCheckout(req, res));
+router.get('/data/session/:sessionId', limited, (req, res) => paymentCheckoutController.guestDataSession(req, res));
 router.get('/data', authenticate, owner, async (req, res) => {
   try {
+    // Achats sans compte de l'adresse vérifiée du compte : rattachés à sa société avant la liste (17/12/2026).
+    await claimGuestEsims({ companyId: req.travelerCompanyId, userId: req.travelerUserId }).catch((e) => console.warn('[traveler-guest] rattachement :', e?.message || e));
     const rows = await CompanyPayment.find({ companyId: req.travelerCompanyId, purpose: { $in: ['traveler_data', TRAVELER_PURPOSE] }, status: 'succeeded', 'meta.dataPlan': { $exists: true } })
       .sort({ createdAt: -1 }).limit(10).select('createdAt meta.dataPlan meta.esim meta.esimSends').lean();
     res.set('Cache-Control', 'no-store');
