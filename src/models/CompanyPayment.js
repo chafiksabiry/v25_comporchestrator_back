@@ -7,7 +7,8 @@ import mongoose from 'mongoose';
 const companyPaymentSchema = new mongoose.Schema({
   companyId: {
     type: mongoose.Schema.Types.ObjectId,
-    required: true,
+    // Achat de data sans compte (17/12/2026) : pas de société au paiement ; rattachée quand le compte de l'acheteur consulte ses eSIM.
+    required: function companyRequired() { return !(this.meta && this.meta.guest === true); },
     index: true
   },
   purpose: {
