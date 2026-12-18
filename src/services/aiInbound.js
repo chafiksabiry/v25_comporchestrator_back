@@ -221,6 +221,8 @@ export async function tryAiInbound({ line, to, from, callSid, lineBusy = false, 
       orchestratorUrl: apiBase,
       learnedAnswers: toInjected(learned), learning: settings.learning.enabled,
       companyProfile,
+      // Accès vérifié ici (liste blanche ou abonnement à l'option agent IA) : dash_calls accepte un abonné hors liste blanche.
+      access: availability.source === 'subscription' ? 'subscription' : 'whitelist',
     };
     const timeoutMs = Math.min(10000, Math.max(1000, int(deps.env.AI_INBOUND_SESSION_TIMEOUT_MS, 5000)));
     const controller = new AbortController();
