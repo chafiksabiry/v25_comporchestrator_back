@@ -301,7 +301,7 @@ assert.match(twiml, /^<Connect action="https:\/\/orch\.test\/api\/phone-numbers\
 const sent = JSON.parse(dashCalls[0].init.body);
 assert.equal(dashCalls[0].url, 'https://dash.test/api/internal/ai-inbound/sessions');
 assert.equal(jwt.verify(dashCalls[0].init.headers.Authorization.split(' ')[1], 't').scope, 'ai-inbound', 'API interne : jeton de service ai-inbound');
-assert.equal(sent.companyId, A); assert.equal(sent.trigger, 'no_human'); assert.equal(sent.level, 'total'); assert.equal(sent.maxCallSeconds, 480); assert.equal(sent.addressForm, 'vous');
+assert.equal(sent.access, 'whitelist', 'entreprise de la liste blanche'); assert.equal(sent.companyId, A); assert.equal(sent.trigger, 'no_human'); assert.equal(sent.level, 'total'); assert.equal(sent.maxCallSeconds, 480); assert.equal(sent.addressForm, 'vous');
 assert.match(sent.announcement.text, /Cabinet Martin\. Je suis l'assistante virtuelle de l'entreprise, une intelligence artificielle\./);
 assert.equal(sent.announcement.mode, 'engine');
 assert.deepEqual(sent.transferTargets, [{ id: E1, name: 'Mme Martin' }], 'noms seulement, jamais de numéro envoyé à l’IA');
@@ -738,6 +738,7 @@ console.log('aiAgentPilot.test.js (apprentissage) : OK');
   assert.equal(await AI.tryAiInbound({ line: lineB, to: '+33150000000', from: '+33612345678', callSid: SID_B, signatureValid: () => true }), null, 'sans abonnement');
   plans[B] = { aiAgent: true };
   assert.match(await AI.tryAiInbound({ line: lineB, to: '+33150000000', from: '+33612345678', callSid: SID_B, signatureValid: () => true }) || '', /<Connect /, 'abonnement ai_agent=true : agent ouvert');
+  assert.equal(JSON.parse(dashCalls.at(-1).init.body).access, 'subscription', 'dash_calls est prévenu que l’accès vient de l’abonnement');
   reset(); store.settings[1].enabled = false;
   assert.equal(await AI.tryAiInbound({ line: lineB, to: '+33150000000', from: '+33612345678', callSid: SID_B, signatureValid: () => true }), null, 'interrupteur coupé : prioritaire');
   // Compteur : minutes incluses et prix de dépassement du produit ; facturation toujours désactivée.
