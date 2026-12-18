@@ -42,7 +42,7 @@ await stripeService.createEmbeddedSubscriptionSession('u1', 'price_1');
 for (const b of bodies) {
   assert.equal(b.mode, 'subscription');
   assert.equal(b.payment_method_collection, 'if_required');
-  assert.equal(b.allow_promotion_codes, false);
+  assert.equal(b.allow_promotion_codes, true);
   assert.ok(!('discounts' in b));
 }
 assert.equal(bodies[0].currency, 'gbp');

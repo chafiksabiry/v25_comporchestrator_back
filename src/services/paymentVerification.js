@@ -11,11 +11,34 @@ const sameCurrency = (a, b) => String(a ?? '').trim().toLowerCase() === String(b
  * Pricing ». Ancienne version : `currency` est celle du client et l'intégration est décrite par `currency_conversion`
  * (source_currency, amount_total) : c'est alors elle qui est comparée au paiement.
  */
+/**
+ * Session Checkout terminée à 0 € par un code à 100 % (code de test du fondateur, 18/12/2026) : Stripe ne crée pas de paiement
+ * (payment_status « no_payment_required ») ; le sous-total reste le prix et la remise le couvre entièrement.
+ */
+export function isFullyDiscountedSession(session) {
+  return Boolean(session)
+    && session.status === 'complete'
+    && session.payment_status === 'no_payment_required'
+    && session.amount_total === 0
+    && Number.isInteger(session.amount_subtotal) && session.amount_subtotal > 0
+    && Number(session.total_details?.amount_discount) === session.amount_subtotal;
+}
+
+/** Session réglée : payée, ou entièrement remise par un code. */
+export function isStripeSessionSettled(session) {
+  return session?.payment_status === 'paid' || isFullyDiscountedSession(session);
+}
+
 export function stripeSessionMismatch(session, payment) {
   if (!session || !payment) return 'session or payment missing';
   if (!payment.providerRef || session.id !== payment.providerRef) return 'session does not belong to this payment';
   const paymentRef = String(session.client_reference_id || session.metadata?.paymentId || '');
   if (!paymentRef || paymentRef !== String(payment._id)) return 'session is linked to another payment';
+  if (isFullyDiscountedSession(session)) {
+    if (session.amount_subtotal !== payment.amount) return 'amount does not match the payment';
+    if (!sameCurrency(session.currency, payment.currency)) return 'currency does not match the payment';
+    return null;
+  }
   if (session.payment_status !== 'paid') return 'session not paid';
   const legacy = session.currency_conversion?.source_currency ? session.currency_conversion : null;
   const total = legacy ? legacy.amount_total : session.amount_total;
