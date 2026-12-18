@@ -31,16 +31,16 @@ const NOMAD = { harx_product: 'callcenter', callcenter_tier: 'nomad_solo' }; // 
 const AI_AGENT = { harx_product: 'callcenter', callcenter_tier: 'accueil', ai_agent: 'true', offer_version: '2026-11' };
 const TAAS = { 'COMMUNICATION MINUTES Included': '120' }; // STARTER, RUNNER : pas de harx_product
 
-test('withoutPromotion : jamais de champ de code ni de remise, même si les paramètres en contiennent', () => {
+test('withoutPromotion : champ de code Stripe affiché, jamais de remise imposée par les paramètres', () => {
   const base = { mode: 'subscription' };
-  assert.deepEqual(withoutPromotion(base), { ...base, allow_promotion_codes: false });
+  assert.deepEqual(withoutPromotion(base), { ...base, allow_promotion_codes: true });
   const forced = withoutPromotion({ ...base, allow_promotion_codes: true, discounts: [{ promotion_code: 'x' }] });
-  assert.equal(forced.allow_promotion_codes, false);
+  assert.equal(forced.allow_promotion_codes, true);
   assert.equal('discounts' in forced, false);
 });
 
 // Fonctions réelles du service (`orig`) : le beforeEach ci-dessous les remplace pour les tests de routes.
-test('sessions Stripe réelles (hébergée et intégrée) : allow_promotion_codes=false, aucun discounts, prix du catalogue en une ligne', async () => {
+test('sessions Stripe réelles (hébergée et intégrée) : allow_promotion_codes=true, aucun discounts, prix du catalogue en une ligne', async () => {
   const bodies = [];
   __setStripeClientForTests({ checkout: { sessions: { create: async (b) => { bodies.push(b); return { id: 'cs' }; } } } });
   await orig.createCheckoutSession('u1', 'price_c', 'https://ok', 'https://ko', {}, null, {});
@@ -49,7 +49,7 @@ test('sessions Stripe réelles (hébergée et intégrée) : allow_promotion_code
   await orig.createEmbeddedSubscriptionSession('u1', 'price_t');
   assert.equal(bodies.length, 4);
   for (const b of bodies) {
-    assert.equal(b.allow_promotion_codes, false);
+    assert.equal(b.allow_promotion_codes, true);
     assert.equal('discounts' in b, false);
     assert.equal(b.line_items.length, 1);
     assert.equal(b.line_items[0].quantity, 1);

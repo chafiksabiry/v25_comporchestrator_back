@@ -1,9 +1,9 @@
 /**
- * Paiement d'abonnement sans aucune promotion (décision du fondateur, 22/11/2026 : tarification simple, plus de code ni de remise,
- * les prix ont été baissés à la place). Toutes les offres (CLOUD, NOMAD, TAAS) : la session Checkout n'affiche aucun champ de code
- * (`allow_promotion_codes=false`) et n'applique aucune remise (`discounts` retiré) ; le client paie le prix du catalogue.
+ * Paiement d'abonnement : aucune remise imposée par le serveur (décision du fondateur, 22/11/2026 : tarification simple, le prix payé
+ * est le prix du catalogue). Exception décidée le 18/12/2026 : le champ de code Stripe est affiché pour que le fondateur teste la
+ * production avec son code personnel à 100 % ; aucun autre code public n'est actif. `discounts` reste retiré.
  */
 export function withoutPromotion(params) {
   const { discounts: _discounts, allow_promotion_codes: _allow, ...rest } = params;
-  return { ...rest, allow_promotion_codes: false };
+  return { ...rest, allow_promotion_codes: true };
 }
