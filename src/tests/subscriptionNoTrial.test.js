@@ -21,7 +21,7 @@ for (const b of bodies) {
   assert.equal(b.subscription_data.metadata.userId, 'u1');
 }
 for (const b of bodies) {
-  assert.equal(b.allow_promotion_codes, false, 'aucun champ de code promotionnel');
+  assert.equal(b.allow_promotion_codes, true, 'champ de code Stripe (code de test du fondateur)');
   assert.ok(!('discounts' in b), 'aucune remise');
 }
 __setStripeClientForTests(null);

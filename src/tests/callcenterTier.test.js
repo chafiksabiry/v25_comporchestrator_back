@@ -15,11 +15,11 @@ assert.equal(callcenterTierFromMetadata(new Map([[' Callcenter_Tier ', 'equipe']
 assert.equal(callcenterTierFromMetadata({}), null);
 assert.equal(callcenterTierFromMetadata(null), null);
 
-// Paiement sans promotion : ni champ de code ni remise, quels que soient les paramètres reçus
+// Paiement : champ de code Stripe affiché (code de test du fondateur), jamais de remise imposée par les paramètres
 const base = { mode: 'subscription', line_items: [{ price: 'price_x', quantity: 1 }] };
-assert.deepEqual(withoutPromotion(base), { ...base, allow_promotion_codes: false });
+assert.deepEqual(withoutPromotion(base), { ...base, allow_promotion_codes: true });
 const forced = withoutPromotion({ ...base, allow_promotion_codes: true, discounts: [{ promotion_code: 'promo_123' }] });
-assert.equal(forced.allow_promotion_codes, false);
+assert.equal(forced.allow_promotion_codes, true);
 assert.equal('discounts' in forced, false);
 assert.equal(forced.mode, 'subscription');
 
