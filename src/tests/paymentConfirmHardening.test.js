@@ -276,3 +276,21 @@ test('webhook : session d\'un autre paiement -> rien n\'est crédité', async ()
   const r = await hook({ id: 'cs_2', client_reference_id: P1 });
   assert.equal(r.skipped, true); assert.equal(payment.status, 'pending'); assert.equal(credited(), false);
 });
+
+test('code de test à 100 % (18/12/2026) : session à 0 € acceptée seulement si la remise couvre tout le prix', () => {
+  const payment = { _id: 'p100', providerRef: 'cs_100', amount: 599, currency: 'eur' };
+  const free = {
+    id: 'cs_100', client_reference_id: 'p100', status: 'complete', payment_status: 'no_payment_required',
+    amount_total: 0, amount_subtotal: 599, currency: 'eur', total_details: { amount_discount: 599 },
+  };
+  assert.equal(V.isFullyDiscountedSession(free), true);
+  assert.equal(V.isStripeSessionSettled(free), true);
+  assert.equal(V.stripeSessionMismatch(free, payment), null);
+  assert.match(V.stripeSessionMismatch({ ...free, amount_subtotal: 100, total_details: { amount_discount: 100 } }, payment), /amount/i);
+  assert.match(V.stripeSessionMismatch({ ...free, currency: 'usd' }, payment), /currency/i);
+  assert.match(V.stripeSessionMismatch({ ...free, id: 'cs_autre' }, payment), /session/i);
+  assert.equal(V.isFullyDiscountedSession({ ...free, status: 'open' }), false);
+  assert.equal(V.isFullyDiscountedSession({ ...free, total_details: { amount_discount: 0 } }), false);
+  assert.equal(V.isFullyDiscountedSession({ ...free, payment_status: 'unpaid' }), false);
+  assert.match(V.stripeSessionMismatch({ ...free, payment_status: 'unpaid' }, payment), /paid/i);
+});

@@ -93,6 +93,8 @@ async function createOneShotCheckoutSession({
     ...(embedded ? { ui_mode: 'embedded_page', redirect_on_completion: 'never' } : { success_url: successUrl, cancel_url: cancelUrl }),
     client_reference_id: String(clientReferenceId),
     ...(manual ? { payment_intent_data: { capture_method: 'manual' } } : {}),
+    // Code de test du fondateur (18/12/2026) : pas en capture manuelle, où un total à 0 € n'a pas de paiement à prélever.
+    ...(manual ? {} : { allow_promotion_codes: true }),
     metadata: {
       paymentId: String(clientReferenceId),
       ...metadata

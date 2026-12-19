@@ -8,7 +8,7 @@ import { stripeService } from '../services/stripeService.js';
 import { fulfillCompanyPaymentOnce } from '../services/paymentFulfillment.js';
 import { bundleAmountCents, bundleLabel, parseBundleQuantities } from '../services/bundlePurchase.js';
 import { config } from '../config/env.js';
-import { paypalCaptureId, paypalCaptureNotCompleted, paypalOrderMismatch, stripeSessionMismatch } from '../services/paymentVerification.js';
+import { isStripeSessionSettled, paypalCaptureId, paypalCaptureNotCompleted, paypalOrderMismatch, stripeSessionMismatch } from '../services/paymentVerification.js';
 import { FALLBACK_PURCHASE_CURRENCY, formatAmountLabel, offerPurchaseCurrency } from '../services/purchaseCurrency.js';
 import { blockCentsFor, minutePacksFor, MINUTE_BLOCK, EXPAT_INCLUDED_MINUTES, EXPAT_TIER, NOMAD_INCLUDED_MINUTES, TRAVELER_DAYS, TRAVELER_INCLUDED_MINUTES, TRAVELER_NUMBER_COUNTRIES, TRAVELER_PRICE_CENTS, TRAVELER_PRICES, travelerPriceFor, NOMAD_ACTIVE_COUNTRIES, NOMAD_SOON_COUNTRIES } from '../services/nomadOffers.js';
 import { MAX_SMS_PER_PURCHASE, SMS_BLOCK, smsBlockPriceCents, smsPacksFor } from '../services/smsOffers.js';
@@ -575,7 +575,7 @@ export const paymentCheckoutController = {
       res.set('Cache-Control', 'no-store');
       if (payment.status === 'pending') {
         const session = await stripeService.retrieveSession(sessionId);
-        if (session.payment_status !== 'paid') return res.status(202).json({ status: 'pending' });
+        if (!isStripeSessionSettled(session)) return res.status(202).json({ status: 'pending' });
         if (stripeSessionMismatch(session, payment)) {
           console.warn(`[nomad-traveler-data/guest] session Stripe refusée pour le paiement ${payment._id}`);
           return res.status(409).json({ error: 'Stripe session does not match this payment' });
@@ -709,7 +709,7 @@ export const paymentCheckoutController = {
           });
         }
 
-        if (session.payment_status !== 'paid') {
+        if (!isStripeSessionSettled(session)) {
           return res.status(402).json({
             error: 'Stripe payment not completed',
             message: `Session status: ${session.payment_status || session.status}`
