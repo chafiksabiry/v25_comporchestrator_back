@@ -12,13 +12,14 @@ const sameCurrency = (a, b) => String(a ?? '').trim().toLowerCase() === String(b
  * (source_currency, amount_total) : c'est alors elle qui est comparée au paiement.
  */
 /**
- * Session Checkout terminée à 0 € par un code à 100 % (code de test du fondateur, 18/12/2026) : Stripe ne crée pas de paiement
- * (payment_status « no_payment_required ») ; le sous-total reste le prix et la remise le couvre entièrement.
+ * Session Checkout terminée à 0 € par un code à 100 % (code de test du fondateur, 18/12/2026) : Stripe ne crée pas de paiement.
+ * payment_status vaut « no_payment_required » ou « paid » (constaté en production le 21/12/2026 sur une session à 0 € avec facture) ;
+ * le sous-total reste le prix et la remise le couvre entièrement.
  */
 export function isFullyDiscountedSession(session) {
   return Boolean(session)
     && session.status === 'complete'
-    && session.payment_status === 'no_payment_required'
+    && (session.payment_status === 'no_payment_required' || session.payment_status === 'paid')
     && session.amount_total === 0
     && Number.isInteger(session.amount_subtotal) && session.amount_subtotal > 0
     && Number(session.total_details?.amount_discount) === session.amount_subtotal;

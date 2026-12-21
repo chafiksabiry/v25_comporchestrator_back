@@ -294,3 +294,15 @@ test('code de test à 100 % (18/12/2026) : session à 0 € acceptée seulement 
   assert.equal(V.isFullyDiscountedSession({ ...free, payment_status: 'unpaid' }), false);
   assert.match(V.stripeSessionMismatch({ ...free, payment_status: 'unpaid' }, payment), /paid/i);
 });
+
+test('code de test à 100 % : Stripe peut renvoyer payment_status « paid » avec un total à 0 € (production, 21/12/2026)', () => {
+  const payment = { _id: 'p698', providerRef: 'cs_698', amount: 698, currency: 'eur' };
+  const paidZero = {
+    id: 'cs_698', client_reference_id: 'p698', status: 'complete', payment_status: 'paid', payment_intent: null,
+    amount_total: 0, amount_subtotal: 698, currency: 'eur', currency_conversion: null, total_details: { amount_discount: 698 },
+  };
+  assert.equal(V.isFullyDiscountedSession(paidZero), true);
+  assert.equal(V.stripeSessionMismatch(paidZero, payment), null);
+  assert.match(V.stripeSessionMismatch({ ...paidZero, total_details: { amount_discount: 300 } }, payment), /amount/i);
+  assert.match(V.stripeSessionMismatch({ ...paidZero, amount_subtotal: 100, total_details: { amount_discount: 100 } }, payment), /amount/i);
+});
